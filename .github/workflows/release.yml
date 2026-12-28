@@ -1,0 +1,120 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-native:
+    name: "Build CLI (${{ matrix.arch }})"
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Swatinem/rust-cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release CLI binary
+        run: cargo build --release --bin nimer-cad-text
+
+      - name: Package compressed CLI binary
+        run: |
+          mkdir -p dist
+          gzip -9 -c target/release/nimer-cad-text > "dist/nimer-cad-text-linux-${{ matrix.arch }}.gz"
+          ls -lh dist/
+
+      - name: Upload native artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: "native-${{ matrix.arch }}"
+          path: "dist/nimer-cad-text-linux-${{ matrix.arch }}.gz"
+
+  build-wasm:
+    name: Build WASM bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Swatinem/rust-cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release WASM module
+        run: |
+          cargo build --target wasm32-unknown-unknown --release \
+            --features wasm --lib
+
+      - name: Package WASM bundle
+        run: |
+          mkdir -p dist pkg
+          WASM_PATH="target/wasm32-unknown-unknown/release/nimer_cad_text.wasm"
+          WB_VER=$(awk '/^name = "wasm-bindgen"/{getline; gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+          if [ -n "$WB_VER" ] && ! command -v wasm-bindgen >/dev/null 2>&1; then
+            URL="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WB_VER}/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl.tar.gz"
+            if curl -fsSL "$URL" -o /tmp/wb.tar.gz; then
+              tar -xzf /tmp/wb.tar.gz -C /tmp
+              install -m 0755 "/tmp/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl/wasm-bindgen" "$HOME/.cargo/bin/wasm-bindgen"
+            else
+              echo "wasm-bindgen ${WB_VER} prebuilt binary unavailable; packaging raw .wasm"
+            fi
+          fi
+          if command -v wasm-bindgen >/dev/null 2>&1; then
+            wasm-bindgen --target web --out-dir pkg "$WASM_PATH"
+          else
+            cp "$WASM_PATH" pkg/nimer_cad_text.wasm
+          fi
+          tar -czf dist/nimer-cad-text-wasm.tar.gz -C pkg .
+          ls -lh dist/ pkg/
+
+      - name: Upload WASM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm
+          path: dist/nimer-cad-text-wasm.tar.gz
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-native, build-wasm]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum nimer-cad-text-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*

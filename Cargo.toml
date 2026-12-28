@@ -1,0 +1,40 @@
+[package]
+name = "nimer-cad-text"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "Apache-2.0"
+description = "CAD text, SHX stroke interpreter, rich MTEXT, Hebrew BiDi and dimension geometry engine in Rust and WebAssembly"
+repository = "https://github.com/roeehrl/nimer-cad-text"
+readme = "README.md"
+keywords = ["cad", "shx", "mtext", "bidi", "hebrew"]
+categories = ["graphics", "text-processing", "wasm", "parser-implementations"]
+
+[lib]
+name = "nimer_cad_text"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "nimer-cad-text"
+path = "src/bin/nimer-cad-text.rs"
+
+[features]
+default = ["truetype"]
+truetype = ["dep:ttf-parser"]
+shaping = ["truetype", "dep:rustybuzz"]
+wasm = ["dep:wasm-bindgen"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+unicode-bidi = "0.3"
+ttf-parser = { version = "0.25", default-features = false, features = ["std"], optional = true }
+rustybuzz = { version = "0.20", optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

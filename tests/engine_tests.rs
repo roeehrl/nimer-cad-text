@@ -1,0 +1,877 @@
+use nimer_cad_text::bidi::{
+    detect_hebrew_order, logical_line_to_visual, HebrewStorageOrder, HebrewStyleContext,
+};
+use nimer_cad_text::builtin_font::{
+    render_builtin_glyph, FontSubstitutionReport, FontWidthProfile,
+};
+use nimer_cad_text::dimension::{
+    generate_dimension_picture, generate_leader_picture, generate_multileader_picture,
+    generate_table_picture, BubbleShape, DimensionSpec, DimensionStyle, LeaderSpec,
+    MultiLeaderContent, MultiLeaderSpec, TableCellSpec, TableSpec, TerminatorKind, ToleranceMode,
+};
+use nimer_cad_text::encoding::{
+    expand_cad_percent_codes, CodePageHint, DetectedEncoding, EditableText,
+};
+use nimer_cad_text::mtext::{
+    layout_mtext, layout_single_text, AttachmentPoint, CadTextColor, FontRegistry,
+    HorizontalTextAlign, MTextDocument, MTextLayoutParams, MTextNodeKind, SingleTextLayoutParams,
+    VerticalTextAlign,
+};
+use nimer_cad_text::shx::{
+    ShxError, ShxEvalOptions, ShxFont, ShxFontMetrics, ShxKind, StrokePrimitive,
+};
+use std::f64::consts::{FRAC_PI_2, PI};
+
+// ============================================================================
+// 1. Untouched String Guarantee & Legacy Encoding Decoder
+// ============================================================================
+
+#[test]
+fn test_untouched_cp1255_and_edit_mutation() {
+    // Windows-1255 bytes for "חדר מגורים " (with intentional trailing space + specific CP1255 bytes):
+    // ח=0xE7, ד=0xE3, ר=0xF8, ' '=0x20, מ=0xEE, ג=0xE2, ו=0xE5, ר=0xF8, י=0xE9, ם=0xED, ' '=0x20
+    let raw_cp1255: Vec<u8> = vec![
+        0xE7, 0xE3, 0xF8, 0x20, 0xEE, 0xE2, 0xE5, 0xF8, 0xE9, 0xED, 0x20,
+    ];
+    let mut text = EditableText::from_bytes(&raw_cp1255, CodePageHint::Auto);
+
+    assert_eq!(text.detected_encoding(), DetectedEncoding::Windows1255);
+    assert_eq!(text.raw_string(), "חדר מגורים ");
+    assert!(!text.is_edited());
+    // Untouched guarantee: exact bytes come back bit-for-bit!
+    assert_eq!(text.to_storage_bytes(), raw_cp1255);
+    assert_eq!(
+        text.to_storage_bytes_in(DetectedEncoding::Utf8),
+        raw_cp1255,
+        "even when requesting UTF-8 target, untouched text MUST return original_bytes verbatim"
+    );
+
+    // Explicit edit mutates and marks edited = true
+    text.set_text("חדר שינה");
+    assert!(text.is_edited());
+    assert_eq!(
+        text.to_storage_bytes(),
+        vec![0xE7, 0xE3, 0xF8, 0x20, 0xF9, 0xE9, 0xF0, 0xE4]
+    );
+    assert_eq!(
+        text.to_storage_bytes_in(DetectedEncoding::Utf8),
+        "חדר שינה".as_bytes()
+    );
+}
+
+#[test]
+fn test_dos862_and_cp1252_mojibake_decoding() {
+    // DOS-862 bytes for visual "המוק" ("קומה") + " ±0.00" (0x9E = ± in Israeli SHX):
+    // ה=0x84, מ=0x8E, ו=0x85, ק=0x97, ' ', ±=0x9E, "0.00"
+    let raw_dos = vec![0x84, 0x8E, 0x85, 0x97, b' ', 0x9E, b'0', b'.', b'0', b'0'];
+    let decoded = EditableText::from_bytes(&raw_dos, CodePageHint::Auto);
+    assert_eq!(decoded.detected_encoding(), DetectedEncoding::Dos862);
+    assert_eq!(decoded.raw_string(), "המוק ±0.00");
+    assert_eq!(decoded.to_storage_bytes(), raw_dos);
+
+    // Same DOS-862 bytes arriving mis-decoded through Windows-1252 (`„Ž…— ž0.00`)
+    let mojibake = "\u{201E}\u{017D}\u{2026}\u{2014} \u{017E}0.00";
+    let recovered = EditableText::from_raw_str(mojibake);
+    assert_eq!(
+        recovered.detected_encoding(),
+        DetectedEncoding::Dos862ViaCp1252
+    );
+    assert_eq!(recovered.raw_string(), "המוק ±0.00");
+    // Still preserves exact original bytes when unedited!
+    assert_eq!(recovered.to_storage_bytes(), mojibake.as_bytes());
+}
+
+#[test]
+fn test_uplus_cif_and_cad_percent_specials() {
+    let raw = b"\\U+05E7\\U+05D5\\U+05DE\\U+05D4 \\M+1817D0.00 \\\\U+05D0";
+    let editable = EditableText::from_bytes(raw, CodePageHint::Auto);
+    assert!(editable.had_unicode_escapes());
+    assert!(editable.had_cif_escapes());
+    // Note `\\U+05D0` had an escaped backslash so `\\` was preserved and `U+05D0` stayed literal!
+    assert_eq!(editable.raw_string(), "קומה ±0.00 \\\\U+05D0");
+    assert_eq!(editable.to_storage_bytes(), raw);
+
+    let specials = expand_cad_percent_codes("%%c16@20 / 90%%d / %%p0.02 / 100%%% %%uOK%%u");
+    assert_eq!(specials.text, "∅16@20 / 90° / ±0.02 / 100% OK");
+    assert_eq!(specials.toggles.len(), 2);
+}
+
+// ============================================================================
+// 2. Hebrew BiDi & Legacy Visual-Order Hebrew Detector
+// ============================================================================
+
+#[test]
+fn test_logical_hebrew_bidi_numbers_slashes_and_signed_brackets() {
+    let ctx = HebrewStyleContext::default();
+
+    // 1. Scale label: "קנה מידה 1:50" -> left-to-right visual glyphs: "1:50 הדימ הנק"
+    let r1 = detect_hebrew_order("קנה מידה 1:50", &ctx);
+    assert_eq!(r1.order, HebrewStorageOrder::Logical);
+    assert!(!r1.visual_order_detected);
+    assert_eq!(r1.visual_display_text, "1:50 הדימ הנק");
+
+    // 2. Opening size with slash: "חלון 120/210" -> "120/210 ןולח"
+    let r2 = detect_hebrew_order("חלון 120/210", &ctx);
+    assert_eq!(r2.order, HebrewStorageOrder::Logical);
+    assert_eq!(r2.visual_display_text, "120/210 ןולח");
+
+    // 3. Signed elevation in parentheses: "מפלס (+3.20)" -> "(+3.20) סלפמ"
+    //    CRITICAL: sign '+' MUST stay on the left of 3.20, and parentheses must mirror cleanly!
+    let r3 = detect_hebrew_order("מפלס (+3.20)", &ctx);
+    assert_eq!(r3.order, HebrewStorageOrder::Logical);
+    assert_eq!(r3.visual_display_text, "(+3.20) סלפמ");
+
+    // 4. Standalone signed elevation in RTL context: "(+3.20)"
+    let v4 = logical_line_to_visual("(+3.20)", Some(true));
+    assert_eq!(v4.visual_text(), "(+3.20)");
+
+    // 5. Plus-minus datum: "קרקע ±0.00" -> "±0.00 עקרק"
+    let r5 = detect_hebrew_order("קרקע ±0.00", &ctx);
+    assert_eq!(r5.visual_display_text, "±0.00 עקרק");
+}
+
+#[test]
+fn test_visual_order_hebrew_detection_final_letters_and_lexicon() {
+    let ctx = HebrewStyleContext::default();
+
+    // Final letter 'ם' at word start: "םירוגמ רדח" (visual for "חדר מגורים")
+    let det1 = detect_hebrew_order("םירוגמ רדח", &ctx);
+    assert!(det1.visual_order_detected);
+    assert_eq!(det1.order, HebrewStorageOrder::VisualRtl);
+    assert!(det1.confidence >= 0.90);
+    assert_eq!(det1.logical_text, "חדר מגורים");
+    // Visual display stays "םירוגמ רדח" (NOT reversed a second time!)
+    assert_eq!(det1.visual_display_text, "םירוגמ רדח");
+
+    // Word without final letters: "המוק" (visual for "קומה")
+    let det2 = detect_hebrew_order("המוק", &ctx);
+    assert!(det2.visual_order_detected);
+    assert_eq!(det2.order, HebrewStorageOrder::VisualRtl);
+    assert_eq!(det2.logical_text, "קומה");
+    assert_eq!(det2.visual_display_text, "המוק");
+
+    // Visual mixed line with ratio: "1:50 הדימ הנק" -> logical "קנה מידה 1:50" (NOT "05:1"!)
+    let det3 = detect_hebrew_order("1:50 הדימ הנק", &ctx);
+    assert!(det3.visual_order_detected);
+    assert_eq!(det3.logical_text, "קנה מידה 1:50");
+    assert_eq!(det3.visual_display_text, "1:50 הדימ הנק");
+
+    // Visual signed elevation: "3.20+ סלפמ" -> logical "מפלס +3.20"
+    let det4 = detect_hebrew_order("3.20+ סלפמ", &ctx);
+    assert!(det4.visual_order_detected);
+    assert_eq!(det4.logical_text, "מפלס +3.20");
+}
+
+#[test]
+fn test_israeli_keyboard_mapped_shx_font_detection() {
+    // In `sivan.shx` / `miryl.shx` / `michal.shx`:
+    // 'e'->'ק', 'u'->'ו', 'n'->'מ', 'v'->'ה' ("קומה"), and "05:1" was typed reversed for "1:50"
+    let sivan_ctx = HebrewStyleContext {
+        font_name: Some("sivan.shx".to_string()),
+        ..Default::default()
+    };
+    let det = detect_hebrew_order("eunv 05:1", &sivan_ctx);
+    assert!(det.visual_order_detected);
+    assert_eq!(det.order, HebrewStorageOrder::VisualKeyboardMapped);
+    assert_eq!(det.logical_text, "קומה 1:50");
+    assert_eq!(det.visual_display_text, "1:50 המוק");
+
+    // Ensure genuine English CAD annotations are NEVER misclassified as keyboard Hebrew
+    let std_ctx = HebrewStyleContext::default();
+    let eng = detect_hebrew_order("MAX 120 cm TYP", &std_ctx);
+    assert_eq!(eng.order, HebrewStorageOrder::NoHebrew);
+    assert!(!eng.visual_order_detected);
+}
+
+// ============================================================================
+// 3. SHX Binary Parser & All 15 Opcodes (0x00..=0x0E + 16-compass vectors)
+// ============================================================================
+
+#[test]
+fn test_shx_all_15_opcodes_and_containers() {
+    let metrics = ShxFontMetrics {
+        title: "CleanRoomTestFont".to_string(),
+        above: 10.0,
+        below: 2.0,
+        modes: 2,
+        is_extended_bigfont: false,
+        cell_width: None,
+    };
+
+    // Subshape 10: simple unit horizontal tick using compass nibble 0x20 (len=2, dir=0 -> +2, 0)
+    let sub_10: &[u8] = &[0x01, 0x20, 0x00];
+
+    // Glyph 65 ('A'): exercises ALL opcodes:
+    // - 0x01 (pen down), 0x24 (compass len=2, dir=4 -> 0, +2)
+    // - 0x04, 2 (multiply scale by 2 -> scale=2)
+    // - 0x03, 2 (divide scale by 2 -> scale=1)
+    // - 0x05 (push [0, 2]), 0x08, 3, 4 (dx=3, dy=4 -> [3, 6]), 0x06 (pop back to [0, 2])
+    // - 0x07, 10 (call subshape 10 -> draws +2, 0 to [2, 2])
+    // - 0x09, 1, 1, 2, -1, 0, 0 (multi dx,dy -> [3, 3] -> [5, 2])
+    // - 0x0A, 2, 0x04 (octant arc: radius=2, CCW from octant 0 spanning 4 octants = 180 deg:
+    //     start at [5,2], octant 0 => center=[3,2], sweeps 180 deg CCW to [1,2])
+    // - 0x0B, 0, 128, 0, 2, 0x01 (fractional arc: start_off=0, end_off=128 (half of 45°=22.5°), r=2, octant 0)
+    // - 0x0C, 4, 0, 127 (bulge arc: dx=4, dy=0, bulge=127 => b=1.0 semicircle!)
+    // - 0x0D, 2, 0, -64, 2, 0, 64, 0, 0 (multiple bulge arcs terminated by 0,0)
+    // - 0x0E, 0x08, 0, -10 (vertical-only displacement: skipped in horizontal mode, executed in vertical mode!)
+    // - 0x02 (pen up), 0x08, 2, 0 (advance pen +2 without drawing)
+    // - 0x00 (end)
+    let glyph_65: Vec<u8> = vec![
+        0x01,
+        0x24, // pen down, move (0, 2)
+        0x04,
+        2, // scale *= 2
+        0x03,
+        2,    // scale /= 2
+        0x05, // push (0, 2)
+        0x08,
+        3,
+        4,    // line to (3, 6)
+        0x06, // pop to (0, 2)
+        0x07,
+        10, // subshape 10 -> line to (2, 2)
+        0x09,
+        1,
+        1,
+        2,
+        (-1i8) as u8,
+        0,
+        0, // multi-line -> (3,3) -> (5,2)
+        0x0A,
+        2,
+        0x04, // octant arc r=2, start_oct=0, span=4 -> ends at (1, 2)
+        0x0B,
+        0,
+        128,
+        0,
+        2,
+        0x01, // fractional arc
+        0x0C,
+        4,
+        0,
+        127, // bulge semicircle dx=4, dy=0
+        0x0D,
+        2,
+        0,
+        (-64i8) as u8,
+        2,
+        0,
+        64,
+        0,
+        0, // multi-bulge arcs
+        0x0E,
+        0x08,
+        0,
+        (-10i8) as u8, // vertical-only move dy=-10
+        0x02,
+        0x08,
+        2,
+        0,    // pen up advance dx=+2
+        0x00, // end
+    ];
+
+    let shx_bytes = ShxFont::compile_shapes_1_1(
+        Some(&metrics),
+        &[(10, "tick", sub_10), (65, "testA", &glyph_65)],
+    );
+    let parsed = ShxFont::parse(&shx_bytes).expect("parse compiled shapes 1.1");
+    assert_eq!(parsed.kind, ShxKind::Shapes11);
+    assert_eq!(parsed.metrics.above, 10.0);
+
+    // Evaluate horizontally (target_height = 10.0 => unit_scale = 1.0, vertical = false)
+    let horiz = parsed
+        .evaluate_glyph(
+            65,
+            &ShxEvalOptions {
+                target_height: 10.0,
+                vertical: false,
+                ..Default::default()
+            },
+        )
+        .expect("eval horizontal");
+
+    // Evaluate vertically (vertical = true => 0x0E executes `0x08, 0, -10`, shifting final advance.y by -10!)
+    let vert = parsed
+        .evaluate_glyph(
+            65,
+            &ShxEvalOptions {
+                target_height: 10.0,
+                vertical: true,
+                ..Default::default()
+            },
+        )
+        .expect("eval vertical");
+
+    assert!(
+        (vert.advance[1] - (horiz.advance[1] - 10.0)).abs() < 1e-6,
+        "opcode 0x0E must skip multi-byte 0x08 in horizontal mode and execute it in vertical mode: horiz={:?}, vert={:?}",
+        horiz.advance,
+        vert.advance
+    );
+    assert!(
+        horiz
+            .primitives
+            .iter()
+            .any(|p| matches!(p, StrokePrimitive::Arc { .. })),
+        "expected circular Arc primitives from 0x0A, 0x0B, 0x0C, 0x0D"
+    );
+
+    // Also test Unifont 1.0 container with Hebrew Unicode codepoint U+05D0 (Alef) calling 2-byte subshape!
+    let unifont_bytes = ShxFont::compile_unifont_1_0(
+        &metrics,
+        &[
+            (0x0010, "sub", &[0x01, 0x40, 0x00]),
+            (0x05D0, "alef", &[0x07, 0x00, 0x10, 0x08, 6, 8, 0x00]),
+        ],
+    );
+    let unifont = ShxFont::parse(&unifont_bytes).expect("parse unifont 1.0");
+    assert_eq!(unifont.kind, ShxKind::Unifont10);
+    let alef_geom = unifont
+        .evaluate_glyph(
+            0x05D0,
+            &ShxEvalOptions {
+                target_height: 10.0,
+                ..Default::default()
+            },
+        )
+        .expect("eval unifont alef");
+    assert!((alef_geom.advance[0] - 10.0).abs() < 1e-6);
+    assert!((alef_geom.advance[1] - 8.0).abs() < 1e-6);
+
+    // Stack underflow protection on malformed pop 0x06
+    let bad_bytes = ShxFont::compile_shapes_1_1(None, &[(1, "bad", &[0x06, 0x00])]);
+    let bad_font = ShxFont::parse(&bad_bytes).unwrap();
+    assert_eq!(
+        bad_font.evaluate_glyph(1, &ShxEvalOptions::default()),
+        Err(ShxError::StackUnderflow)
+    );
+}
+
+#[test]
+fn test_builtin_clean_room_font_full_hebrew_and_substitution_report() {
+    // Verify every single Hebrew letter Alef..Tav (U+05D0..=U+05EA, 27 glyphs) + symbols produce non-empty strokes
+    for cp in 0x05D0u32..=0x05EAu32 {
+        let ch = char::from_u32(cp).unwrap();
+        let g = render_builtin_glyph(ch, FontWidthProfile::ShxHebrew, 2.5, 1.0, 0.0);
+        assert!(
+            !g.polylines.is_empty(),
+            "Hebrew glyph {:?} (U+{:04X}) must have vector strokes",
+            ch,
+            cp
+        );
+        assert!(g.advance_x > 0.5 && g.bounds.is_valid());
+    }
+    for sym in ['∅', '°', '±', '₪', '×', '÷', '⌒', '׳', '״'] {
+        let g = render_builtin_glyph(sym, FontWidthProfile::ArchitecturalSans, 2.5, 1.0, 0.0);
+        assert!(
+            !g.polylines.is_empty(),
+            "symbol {:?} must have strokes",
+            sym
+        );
+    }
+
+    let mut report = FontSubstitutionReport::new();
+    report.record_substitution("hebtxt.shx", FontWidthProfile::ShxHebrew);
+    report.record_substitution("hebtxt.shx", FontWidthProfile::ShxHebrew);
+    let entries = report.entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].usage_count, 2);
+    assert!(entries[0].message_he.contains("hebtxt.shx"));
+    assert!(entries[0].message_en.contains("hebtxt.shx"));
+}
+
+// ============================================================================
+// 4. Rich MTEXT Parser, Lossless Untouched Serialization & Caret Hit-Testing
+// ============================================================================
+
+#[test]
+fn test_mtext_nested_formatting_and_lossless_untouched_serialization() {
+    // Intentional non-canonical formatting (e.g., `\H2.500;`, `\fHeebo|b1|i0|c177|p34;`)
+    // that MUST survive letter-for-letter in untouched nodes!
+    let raw = "{\\fHeebo|b1|i0|c177|p34;\\H2.500;\\C1;קומה א'\\P}{\\W0.85;\\L\\O\\Kמפלס\\l\\o\\k\\~\\S+3.20^-0.05; \\{בטון\\}}";
+    let mut doc = MTextDocument::parse(raw);
+
+    // 1. Completely untouched document serializes back byte-for-byte identical!
+    assert_eq!(doc.serialize(), raw);
+    assert_eq!(doc.plain_text(), "קומה א'\nמפלס\u{00A0}+3.20 -0.05 {בטון}");
+
+    // 2. Edit ONLY the inner text node inside the first group ("קומה א'" -> "קומה ב'"),
+    //    leaving `\fHeebo|b1|i0|c177|p34;`, `\H2.500;`, and the entire second `{...}` untouched!
+    if let MTextNodeKind::Group { children } = &mut doc.nodes[0].node {
+        // Find the Text node "קומה א'"
+        let text_node = children
+            .iter_mut()
+            .find(|n| matches!(n.node, MTextNodeKind::Text { .. }))
+            .expect("find text child");
+        text_node.set_text("קומה ב'");
+    } else {
+        panic!("expected first node to be Group");
+    }
+
+    let reserialized = doc.serialize();
+    assert_eq!(
+        reserialized,
+        "{\\fHeebo|b1|i0|c177|p34;\\H2.500;\\C1;קומה ב'\\P}{\\W0.85;\\L\\O\\Kמפלס\\l\\o\\k\\~\\S+3.20^-0.05; \\{בטון\\}}"
+    );
+}
+
+#[test]
+fn test_mtext_word_wrap_attachments_and_caret_hit_testing() {
+    let fonts = FontRegistry::new();
+    let params = MTextLayoutParams {
+        insert_point: [10.0, 50.0],
+        nominal_height: 2.5,
+        rotation_deg: 0.0,
+        attachment: AttachmentPoint::TopRight,
+        reference_width: 24.0,
+        default_font: "Heebo.ttf".to_string(),
+        ..Default::default()
+    };
+
+    let layout = layout_mtext("חדר מגורים מרווח עם מרפסת שמש", &params, &fonts);
+    assert!(
+        layout.lines.len() >= 2,
+        "expected wrapping into multiple lines at width 24.0, got {}",
+        layout.lines.len()
+    );
+    assert!(!layout.substitutions.is_empty());
+
+    // Round-trip caret hit-testing across every character boundary in `layout.plain_text`!
+    for (byte_idx, ch) in layout.plain_text.char_indices() {
+        if ch == '\n' {
+            continue;
+        }
+        let rect = layout.byte_offset_to_caret_rect(byte_idx);
+        assert!(rect.height > 0.0);
+        // Click slightly inside the line near `rect.baseline_point`
+        let mid_pt = [
+            0.5 * (rect.baseline_point[0] + rect.top_point[0]),
+            0.5 * (rect.baseline_point[1] + rect.top_point[1]),
+        ];
+        let hit = layout.point_to_byte_offset(mid_pt);
+        assert_eq!(hit.line_index, rect.line_index);
+        assert!(
+            (hit.caret.baseline_point[0] - rect.baseline_point[0]).abs() < 1e-4,
+            "caret hit-test at byte {} ({:?}) drifted: expected x={}, got x={}",
+            byte_idx,
+            ch,
+            rect.baseline_point[0],
+            hit.caret.baseline_point[0]
+        );
+    }
+
+    // Also test single-line TEXT inside a mirrored block (`transform` with det < 0): stays readable!
+    let single = layout_single_text(
+        "%%c12",
+        &SingleTextLayoutParams {
+            first_point: [0.0, 0.0],
+            second_point: Some([20.0, 0.0]),
+            height: 2.5,
+            horizontal_align: HorizontalTextAlign::Center,
+            vertical_align: VerticalTextAlign::Middle,
+            transform: [-1.0, 0.0, 100.0, 0.0, 1.0, 0.0], // mirrored X block
+            ..Default::default()
+        },
+        &fonts,
+    );
+    assert_eq!(single.plain_text, "∅12");
+    assert_eq!(single.lines.len(), 1);
+    // dir_along must remain +X (+1, 0), NOT flipped to (-1, 0) backwards!
+    assert!((single.lines[0].dir_along[0] - 1.0).abs() < 1e-6);
+}
+
+// ============================================================================
+// 5. TrueType / OpenType Outline Triangulation & System Font Shaping
+// ============================================================================
+
+#[cfg(feature = "truetype")]
+#[test]
+fn test_truetype_hole_triangulation_and_shaping() {
+    use nimer_cad_text::truetype::{
+        shape_truetype_run, triangulate_glyph_contours, TrueTypeShapeOptions,
+    };
+
+    // 1. Test hole-aware polygon triangulator on a square outer contour with an interior square hole (like 'ם')
+    let outer = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+    let hole = vec![[3.0, 3.0], [3.0, 7.0], [7.0, 7.0], [7.0, 3.0]];
+    let tris = triangulate_glyph_contours(&[outer, hole]);
+    assert!(
+        tris.len() >= 6,
+        "donut polygon with hole must triangulate into >= 6 triangles, got {}",
+        tris.len()
+    );
+    let total_area: f64 = tris
+        .iter()
+        .map(|t| {
+            0.5 * ((t[1][0] - t[0][0]) * (t[2][1] - t[0][1])
+                - (t[1][1] - t[0][1]) * (t[2][0] - t[0][0]))
+                .abs()
+        })
+        .sum();
+    // Outer area = 100, hole area = 16 => net filled area MUST equal 84.0!
+    assert!(
+        (total_area - 84.0).abs() < 1e-6,
+        "expected triangulated area 84.0 (outer 100 - hole 16), got {total_area}"
+    );
+
+    // 2. If running on macOS/Linux with a standard system TrueType font available, shape real glyphs too
+    for candidate in [
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ] {
+        if let Ok(bytes) = std::fs::read(candidate) {
+            let run = shape_truetype_run(
+                &bytes,
+                "A0",
+                &TrueTypeShapeOptions {
+                    cap_height: 10.0,
+                    ..Default::default()
+                },
+            )
+            .expect("shape system TTF");
+            assert_eq!(run.glyphs.len(), 2);
+            assert!(run.total_advance_x > 8.0);
+            assert!(!run.glyphs[0].contours.is_empty());
+            assert!(!run.glyphs[0].triangles.is_empty());
+            // Capital letter 'A' height should closely match requested `cap_height = 10.0`!
+            assert!((run.bounds.height() - 10.0).abs() < 1.0);
+            break;
+        }
+    }
+}
+
+// ============================================================================
+// 6. All 10 Dimension Families, Explicit Override Rule, Leaders & Tables
+// ============================================================================
+
+#[test]
+fn test_all_10_dimension_types_and_explicit_override_flagging() {
+    let fonts = FontRegistry::new();
+    let mut style = DimensionStyle::default();
+
+    // 1. Linear dimension (automatic measurement `<>`)
+    let lin = generate_dimension_picture(
+        &DimensionSpec::Linear {
+            p1: [0.0, 0.0],
+            p2: [120.0, 0.0],
+            dim_line_point: [60.0, 15.0],
+            angle_rad: 0.0,
+            explicit_text: None,
+        },
+        &style,
+        &fonts,
+    );
+    assert!(!lin.overridden_text_flagged);
+    assert_eq!(lin.measured_values, vec![120.0]);
+    assert_eq!(lin.displayed_texts, vec!["120"]);
+    assert!(!lin.primitives.is_empty());
+
+    // 1b. Linear dimension with `<>` affix template -> NOT flagged as overridden!
+    let lin_template = generate_dimension_picture(
+        &DimensionSpec::Linear {
+            p1: [0.0, 0.0],
+            p2: [120.0, 0.0],
+            dim_line_point: [60.0, 15.0],
+            angle_rad: 0.0,
+            explicit_text: Some("<> ס\"מ".to_string()),
+        },
+        &style,
+        &fonts,
+    );
+    assert!(!lin_template.overridden_text_flagged);
+    assert_eq!(lin_template.displayed_texts, vec!["120 ס\"מ"]);
+
+    // 1c. EXPLICIT OVERRIDE RULE (DESIGN.md §10): wall measures 118.4, user typed "120" ->
+    //     MUST set `overridden_text_flagged = true` and preserve "120" verbatim!
+    let lin_override = generate_dimension_picture(
+        &DimensionSpec::Linear {
+            p1: [0.0, 0.0],
+            p2: [118.4, 0.0],
+            dim_line_point: [59.2, 15.0],
+            angle_rad: 0.0,
+            explicit_text: Some("120".to_string()),
+        },
+        &style,
+        &fonts,
+    );
+    assert!(
+        lin_override.overridden_text_flagged,
+        "typed dimension override MUST set overridden_text_flagged = true"
+    );
+    assert!((lin_override.measured_values[0] - 118.4).abs() < 1e-6);
+    assert_eq!(lin_override.formatted_measurements, vec!["118.4"]);
+    assert_eq!(
+        lin_override.displayed_texts,
+        vec!["120"],
+        "typed dimension text MUST NEVER be recalculated or overwritten in silence"
+    );
+
+    // 2. Aligned dimension (3-4-5 triangle -> length 50.0) with filled arrowheads & deviation tolerance
+    style.terminator = TerminatorKind::ClosedFilled;
+    style.tolerance = ToleranceMode::Deviation {
+        upper: 0.2,
+        lower: 0.1,
+    };
+    let aligned = generate_dimension_picture(
+        &DimensionSpec::Aligned {
+            p1: [0.0, 0.0],
+            p2: [30.0, 40.0],
+            dim_line_point: [-10.0, 20.0],
+            explicit_text: None,
+        },
+        &style,
+        &fonts,
+    );
+    assert!((aligned.measured_values[0] - 50.0).abs() < 1e-6);
+    assert_eq!(aligned.displayed_texts, vec!["50\\S+0.2^-0.1;"]);
+    style.tolerance = ToleranceMode::None;
+
+    // 3. Angular dimension (90°)
+    let angular = generate_dimension_picture(
+        &DimensionSpec::Angular {
+            vertex: [0.0, 0.0],
+            ray1_point: [20.0, 0.0],
+            ray2_point: [0.0, 20.0],
+            arc_point: [10.0, 10.0],
+            explicit_text: None,
+        },
+        &style,
+        &fonts,
+    );
+    assert!((angular.measured_values[0] - 90.0).abs() < 1e-6);
+    assert_eq!(angular.displayed_texts, vec!["90°"]);
+
+    // 4. Radius dimension (`R25`)
+    let rad = generate_dimension_picture(
+        &DimensionSpec::Radius {
+            center: [0.0, 0.0],
+            chord_point: [25.0, 0.0],
+            leader_point: Some([10.0, 0.0]),
+            explicit_text: None,
+        },
+        &style,
+        &fonts,
+    );
+    assert_eq!(rad.displayed_texts, vec!["R25"]);
+
+    // 5. Diameter dimension (`∅40`)
+    let dia = generate_dimension_picture(
+        &DimensionSpec::Diameter {
+            chord_point1: [-20.0, 0.0],
+            chord_point2: [20.0, 0.0],
+            leader_point: None,
+            explicit_text: None,
+        },
+        &style,
+        &fonts,
+    );
+    assert_eq!(dia.displayed_texts, vec!["∅40"]);
+
+    // 6. ArcLength dimension (`r = 10`, `0..PI/2` => `5 * PI` = `15.71`)
+    let arclen = generate_dimension_picture(
+        &DimensionSpec::ArcLength {
+            center: [0.0, 0.0],
+            radius: 10.0,
+            start_angle_rad: 0.0,
+            end_angle_rad: FRAC_PI_2,
+            offset_radius: 14.0,
+            explicit_text: None,
+        },
+        &style,
+        &fonts,
+    );
+    assert!((arclen.measured_values[0] - 5.0 * PI).abs() < 1e-6);
+    assert!(arclen.displayed_texts[0].starts_with('⌒'));
+
+    // 7. Ordinate dimension
+    let ord = generate_dimension_picture(
+        &DimensionSpec::Ordinate {
+            origin: [100.0, 200.0],
+            feature_point: [145.5, 230.0],
+            leader_endpoint: [150.0, 260.0],
+            measure_x: true,
+            explicit_text: None,
+        },
+        &style,
+        &fonts,
+    );
+    assert!((ord.measured_values[0] - 45.5).abs() < 1e-6);
+    assert_eq!(ord.displayed_texts, vec!["45.5"]);
+
+    // 8. Jogged large-radius dimension
+    let jogged = generate_dimension_picture(
+        &DimensionSpec::Jogged {
+            true_center: [-500.0, 0.0],
+            center_override: [-40.0, 0.0],
+            chord_point: [0.0, 0.0],
+            jog_point: [-20.0, 0.0],
+            explicit_text: None,
+        },
+        &style,
+        &fonts,
+    );
+    assert!((jogged.measured_values[0] - 500.0).abs() < 1e-6);
+    assert_eq!(jogged.displayed_texts, vec!["R500"]);
+
+    // 9. Baseline dimension stack
+    let base = generate_dimension_picture(
+        &DimensionSpec::Baseline {
+            base_point: [0.0, 0.0],
+            target_points: vec![[100.0, 0.0], [240.0, 0.0], [360.0, 0.0]],
+            first_dim_line_point: [50.0, 15.0],
+            angle_rad: 0.0,
+            baseline_spacing: 10.0,
+            explicit_texts: vec![None, None, None],
+        },
+        &style,
+        &fonts,
+    );
+    assert_eq!(base.measured_values, vec![100.0, 240.0, 360.0]);
+
+    // 10. Continuous dimension chain (with an explicit override on segment 2!)
+    let cont = generate_dimension_picture(
+        &DimensionSpec::Continuous {
+            chain_points: vec![[0.0, 0.0], [90.0, 0.0], [210.0, 0.0], [230.0, 0.0]],
+            dim_line_point: [50.0, 15.0],
+            angle_rad: 0.0,
+            explicit_texts: vec![None, Some("120 נטו".to_string()), None],
+        },
+        &style,
+        &fonts,
+    );
+    assert_eq!(cont.measured_values, vec![90.0, 120.0, 20.0]);
+    assert_eq!(cont.displayed_texts, vec!["90", "120 נטו", "20"]);
+    assert!(cont.overridden_text_flagged);
+}
+
+#[test]
+fn test_leaders_multileaders_and_rtl_schedule_table() {
+    let fonts = FontRegistry::new();
+    let style = DimensionStyle::default();
+
+    let leader = generate_leader_picture(
+        &LeaderSpec {
+            vertices: vec![[0.0, 0.0], [15.0, 20.0]],
+            add_landing_shoulder: true,
+            landing_length: 8.0,
+            text: Some("קיר בטון 20 ס\"מ".to_string()),
+            text_width: 40.0,
+            box_frame: true,
+        },
+        &style,
+        &fonts,
+    );
+    assert_eq!(leader.text_layouts.len(), 1);
+    assert!(leader.bounds.width() > 15.0);
+
+    let mleader = generate_multileader_picture(
+        &MultiLeaderSpec {
+            branches: vec![vec![[0.0, 0.0]], vec![[10.0, -5.0]]],
+            landing_point: [25.0, 15.0],
+            dogleg_length: 6.0,
+            dogleg_right: true,
+            content: MultiLeaderContent::TagBubble {
+                tag: "ח-1".to_string(),
+                shape: BubbleShape::Circle,
+                radius: 5.0,
+            },
+        },
+        &style,
+        &fonts,
+    );
+    assert_eq!(mleader.text_layouts.len(), 1);
+    assert!(!mleader.primitives.is_empty());
+
+    // RTL Israeli opening schedule table with merged title header row (`col_span = 3`)
+    let table = generate_table_picture(
+        &TableSpec {
+            top_left: [0.0, 100.0],
+            col_widths: vec![25.0, 35.0, 30.0],
+            row_heights: vec![10.0, 8.0, 8.0],
+            rtl_columns: true,
+            cell_padding_x: 2.0,
+            cell_padding_y: 1.5,
+            default_text_height: 2.5,
+            font: "Heebo.ttf".to_string(),
+            grid_color: CadTextColor::ByLayer,
+            text_color: CadTextColor::ByLayer,
+            cells: vec![
+                TableCellSpec {
+                    row: 0,
+                    col: 0,
+                    row_span: 1,
+                    col_span: 3,
+                    text: "רשימת פתחים".to_string(),
+                    text_height: Some(3.2),
+                    align: Some(AttachmentPoint::MiddleCenter),
+                },
+                TableCellSpec {
+                    row: 1,
+                    col: 0,
+                    row_span: 1,
+                    col_span: 1,
+                    text: "סימון".to_string(),
+                    text_height: None,
+                    align: None,
+                },
+                TableCellSpec {
+                    row: 1,
+                    col: 1,
+                    row_span: 1,
+                    col_span: 1,
+                    text: "מידות".to_string(),
+                    text_height: None,
+                    align: None,
+                },
+                TableCellSpec {
+                    row: 1,
+                    col: 2,
+                    row_span: 1,
+                    col_span: 1,
+                    text: "הערות".to_string(),
+                    text_height: None,
+                    align: None,
+                },
+                TableCellSpec {
+                    row: 2,
+                    col: 0,
+                    row_span: 1,
+                    col_span: 1,
+                    text: "ח-01".to_string(),
+                    text_height: None,
+                    align: None,
+                },
+                TableCellSpec {
+                    row: 2,
+                    col: 1,
+                    row_span: 1,
+                    col_span: 1,
+                    text: "120/210".to_string(),
+                    text_height: None,
+                    align: None,
+                },
+                TableCellSpec {
+                    row: 2,
+                    col: 2,
+                    row_span: 1,
+                    col_span: 1,
+                    text: "זכוכית בידודית".to_string(),
+                    text_height: None,
+                    align: None,
+                },
+            ],
+        },
+        &fonts,
+    );
+    assert_eq!(table.cell_layouts.len(), 7);
+    assert!((table.bounds.width() - 90.0).abs() < 1e-6);
+    assert!((table.bounds.height() - 26.0).abs() < 1e-6);
+    // Because `rtl_columns = true`, col 0 ("ח-01") must sit to the RIGHT of col 2 ("זכוכית בידודית")!
+    let col0_x = table.cell_layouts[4].bounds.min[0];
+    let col2_x = table.cell_layouts[6].bounds.min[0];
+    assert!(
+        col0_x > col2_x,
+        "in RTL schedule table, logical column 0 must be placed to the right of column 2: col0_x={col0_x}, col2_x={col2_x}"
+    );
+}
