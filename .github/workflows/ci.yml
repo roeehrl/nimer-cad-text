@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Format, Clippy, Tests & WASM Size Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+
+      - name: Swatinem/rust-cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (all features)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: "Run tests (all features: truetype + shaping + wasm)"
+        run: cargo test --all-features
+
+      - name: "Run tests (default features: truetype)"
+        run: cargo test
+
+      - name: Run tests (core only, no-default-features)
+        run: cargo test --no-default-features
+
+      - name: Build release CLI binary
+        run: cargo build --release --bin nimer-cad-text
+
+      - name: Build WASM & enforce <= 180 KB gzip -9 budget
+        run: |
+          cargo build --target wasm32-unknown-unknown --release --no-default-features --features wasm --lib
+          RAW_CORE=$(wc -c < target/wasm32-unknown-unknown/release/nimer_cad_text.wasm)
+          GZIP_CORE=$(gzip -9 -c target/wasm32-unknown-unknown/release/nimer_cad_text.wasm | wc -c)
+          echo "WASM (core+wasm): raw=${RAW_CORE} bytes, gzip -9=${GZIP_CORE} bytes"
+          test "$GZIP_CORE" -le 184320
+
+          cargo build --target wasm32-unknown-unknown --release --features wasm --lib
+          RAW_TTF=$(wc -c < target/wasm32-unknown-unknown/release/nimer_cad_text.wasm)
+          GZIP_TTF=$(gzip -9 -c target/wasm32-unknown-unknown/release/nimer_cad_text.wasm | wc -c)
+          echo "WASM (default truetype+wasm): raw=${RAW_TTF} bytes, gzip -9=${GZIP_TTF} bytes"
+          test "$GZIP_TTF" -le 184320
