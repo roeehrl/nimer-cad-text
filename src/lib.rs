@@ -66,9 +66,9 @@ pub use dimension::{
     ToleranceMode,
 };
 pub use encoding::{
-    decode_cp1255, decode_cp862, decode_raw_codepage, expand_cad_escape_sequences,
-    expand_cad_escape_sequences_with_hint, expand_cad_percent_codes, CodePageHint,
-    DetectedEncoding, EditableText,
+    decode_cp1255, decode_cp862, decode_israeli_7bit_shx_text, decode_raw_codepage,
+    expand_cad_escape_sequences, expand_cad_escape_sequences_with_hint, expand_cad_percent_codes,
+    is_israeli_7bit_shx_font, CodePageHint, DetectedEncoding, EditableText,
 };
 pub use mtext::{
     layout_mtext, layout_mtext_document, layout_single_text, AttachmentPoint, CadTextColor,

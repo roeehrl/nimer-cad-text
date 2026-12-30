@@ -1062,6 +1062,302 @@ fn encode_cp1252_with_uplus(s: &str) -> Vec<u8> {
     out
 }
 
+/// Stem of a CAD font name: strips directory path, lowercases, and strips `.shx`/`.ttf`/`.otf`/`.ttc`.
+fn shx_font_stem_lower(font_name: &str) -> String {
+    let base = font_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(font_name)
+        .trim()
+        .to_ascii_lowercase();
+    base.strip_suffix(".shx")
+        .or_else(|| base.strip_suffix(".ttf"))
+        .or_else(|| base.strip_suffix(".otf"))
+        .or_else(|| base.strip_suffix(".ttc"))
+        .unwrap_or(&base)
+        .to_string()
+}
+
+fn is_truetype_font_ext(font_name: &str) -> bool {
+    let lower = font_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(font_name)
+        .trim()
+        .to_ascii_lowercase();
+    lower.ends_with(".ttf") || lower.ends_with(".otf") || lower.ends_with(".ttc")
+}
+
+/// Returns `true` if `font_name` names a known Israeli 7-bit SI-1452 QWERTY-mapped Hebrew SHX font.
+/// TrueType / OpenType fonts always return `false`.
+pub fn is_israeli_7bit_shx_font(font_name: &str) -> bool {
+    if is_truetype_font_ext(font_name) {
+        return false;
+    }
+    let stem = shx_font_stem_lower(font_name);
+    if stem.is_empty() {
+        return false;
+    }
+    matches!(
+        stem.as_str(),
+        "sivan"
+            | "sivan_m"
+            | "sivan-m"
+            | "moran"
+            | "moran_m"
+            | "moran-m"
+            | "michal"
+            | "michal_m"
+            | "michal-m"
+            | "miriam"
+            | "miriam_m"
+            | "miriam-m"
+            | "miryl"
+            | "miryl_m"
+            | "mirym"
+            | "simpheb"
+            | "simpheb_m"
+            | "simpheb-m"
+            | "heb"
+            | "heb2"
+            | "heb_m"
+            | "heb-m"
+            | "hebtxt"
+            | "hebtxt_m"
+            | "hebtxt-m"
+            | "techno"
+            | "techno_m"
+            | "techno-m"
+            | "oron"
+            | "oron_m"
+            | "oron-m"
+            | "oreon"
+            | "oreon_m"
+            | "oreon-m"
+    )
+}
+
+/// Returns `true` when `font_name` is an inherently mirrored (right-to-left) Israeli 7-bit SHX font.
+fn is_mirrored_shx_font(font_name: &str) -> bool {
+    let stem = shx_font_stem_lower(font_name);
+    stem.ends_with("_m") || stem.ends_with("-m")
+}
+
+/// Map a single lowercase Israeli SI-1452 QWERTY key to its Hebrew glyph.
+/// Uppercase Latin letters `A..=Z` are preserved as Latin.
+fn si1452_char_to_hebrew(ch: char) -> char {
+    match ch {
+        't' => 'א',
+        'c' => 'ב',
+        'd' => 'ג',
+        's' => 'ד',
+        'v' => 'ה',
+        'u' => 'ו',
+        'z' => 'ז',
+        'j' => 'ח',
+        'y' => 'ט',
+        'h' => 'י',
+        'f' => 'כ',
+        'k' => 'ל',
+        'n' => 'מ',
+        'b' => 'נ',
+        'x' => 'ס',
+        'g' => 'ע',
+        'p' => 'פ',
+        'm' => 'צ',
+        'e' => 'ק',
+        'r' => 'ר',
+        'a' => 'ש',
+        ',' => 'ת',
+        'l' => 'ך',
+        'o' => 'ם',
+        'i' => 'ן',
+        ';' => 'ף',
+        '.' => 'ץ',
+        'q' => '/',
+        'w' => '\'',
+        '/' => '.',
+        other => other,
+    }
+}
+
+/// Guard against mistaking plain English words (e.g. `h=+2.30`, `room`, `wall`, `door`, `level`)
+/// inside dual-use `heb`/`hebtxt` styles for SI-1452 encoded Hebrew.
+fn looks_like_english_in_ambiguous_font(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("h=")
+        || lower.starts_with("h:")
+        || lower.starts_with("uk=")
+        || lower.starts_with("u.k")
+        || lower.starts_with("ok=")
+        || lower.starts_with("o.k")
+        || lower.starts_with("el=")
+        || lower.starts_with("ffl")
+    {
+        return true;
+    }
+    const COMMON_EN: &[&str] = &[
+        "room", "wall", "door", "win", "window", "floor", "plan", "scale", "level", "bath",
+        "kitchen", "living", "bedroom", "hall", "lobby", "stair", "stairs", "roof", "slab", "beam",
+        "col", "north", "south", "east", "west", "section", "elev", "detail", "note", "notes",
+        "area", "sqm", "cm", "mm", "kg", "wc", "ac", "tv", "up", "dn", "typ", "ref", "max", "min",
+        "dia", "rad", "no", "id", "by", "rev", "dwg", "text",
+    ];
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|w| w.len() >= 2)
+        .collect();
+    if words.is_empty() {
+        return true;
+    }
+    let en_hits = words.iter().filter(|w| COMMON_EN.contains(w)).count();
+    en_hits * 2 >= words.len() && en_hits > 0
+}
+
+fn is_ltr_token_core(ch: char) -> bool {
+    ch.is_ascii_digit()
+        || ch.is_ascii_uppercase()
+        || matches!(ch, '+' | '-' | '=' | ':' | '%' | '°' | '×' | '*')
+}
+
+/// Decode a raw string stored using an Israeli 7-bit SI-1452 Hebrew SHX font
+/// (`sivan_m`, `moran_m`, `michal`, `miriam`, `simpheb`, `heb2`, `hebtxt_m`, etc.)
+/// into canonical logical UTF-8 Hebrew with properly oriented embedded numbers/symbols.
+///
+/// Returns `None` when `font_name` is not an Israeli 7-bit SHX font, when `raw` already
+/// contains Unicode Hebrew (`U+0590..=U+05FF`), or when `raw` has no lowercase SI-1452
+/// Hebrew glyph candidates (e.g. pure numbers or English text inside `heb`/`hebtxt`).
+pub fn decode_israeli_7bit_shx_text(
+    raw: &str,
+    font_name: &str,
+    generation_flags: u16,
+) -> Option<String> {
+    if !is_israeli_7bit_shx_font(font_name) || raw.is_empty() {
+        return None;
+    }
+    // Already Unicode Hebrew (logical or visual) — never re-map.
+    if raw.chars().any(|c| ('\u{0590}'..='\u{05FF}').contains(&c)) {
+        return None;
+    }
+    // Must be pure 7-bit ASCII (or standard CAD symbols like °, ±, ²) and contain at least
+    // one lowercase ASCII letter.
+    if raw
+        .chars()
+        .any(|c| (c as u32) >= 0x80 && !matches!(c, '°' | '±' | '²' | '×' | '÷' | '⌀' | '∅'))
+    {
+        return None;
+    }
+    let is_mirrored = is_mirrored_shx_font(font_name) || (generation_flags & 2) != 0;
+    let has_lower_alpha = raw.chars().any(|c| c.is_ascii_lowercase());
+    let has_mirrored_rtl_num = is_mirrored
+        && raw.chars().any(|c| c.is_ascii_digit())
+        && (raw.contains('/')
+            || raw.contains('=')
+            || raw.contains('+')
+            || raw.contains('-')
+            || raw.contains(':'));
+    if !has_lower_alpha && !has_mirrored_rtl_num {
+        return None;
+    }
+
+    let stem = shx_font_stem_lower(font_name);
+    let is_ambiguous_stem = matches!(
+        stem.as_str(),
+        "heb" | "heb2" | "hebtxt" | "simpheb" | "techno" | "oron" | "oreon"
+    );
+    if is_ambiguous_stem && !is_mirrored && looks_like_english_in_ambiguous_font(raw) {
+        return None;
+    }
+    // Guard `x` dimensions like `9.53 x 2.86 = 27.42` where `x` is the only lowercase letter.
+    let lower_count = raw.chars().filter(|c| c.is_ascii_lowercase()).count();
+    let digit_count = raw.chars().filter(|c| c.is_ascii_digit()).count();
+    if is_ambiguous_stem && lower_count == 1 && digit_count >= 2 && raw.contains('x') {
+        return None;
+    }
+
+    let chars: Vec<char> = raw.chars().collect();
+
+    if is_mirrored {
+        // Mirrored (`_m` / DXF group 71 bit 2) Israeli SHX fonts draw characters R-to-L:
+        // Hebrew letter runs are ALREADY in logical reading order, while maximal embedded
+        // LTR runs (digits, signs, `=`, `:`, `/`-as-decimal, uppercase Latin) were typed
+        // reversed (e.g. `'01/1+ = H'` -> `'H = +1.10'`, `'ngev gs 90/1+'` -> `'מעקה עד +1.09'`,
+        // `'001 : 1'` -> `'1 : 100'`).
+        let mut out = String::with_capacity(raw.len() * 2);
+        let mut i = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            if is_ltr_token_core(ch) {
+                let start = i;
+                i += 1;
+                // Extend across digits, uppercase Latin, signs, and `/`, `:`, `.`, or space
+                // strictly when followed by another LTR token char (keeping trailing/leading spaces outside).
+                let mut end_ltr = i;
+                while i < chars.len() {
+                    let c = chars[i];
+                    if is_ltr_token_core(c) {
+                        i += 1;
+                        end_ltr = i;
+                    } else if matches!(c, '/' | '.' | ' ')
+                        && chars[i + 1..].iter().any(|&nc| is_ltr_token_core(nc))
+                    {
+                        // Stop extending across spaces if the next non-space token starts with a lowercase Hebrew letter.
+                        let mut peek = i + 1;
+                        while peek < chars.len() && chars[peek] == ' ' {
+                            peek += 1;
+                        }
+                        if peek < chars.len() && is_ltr_token_core(chars[peek]) {
+                            i += 1;
+                            if c != ' ' {
+                                end_ltr = i;
+                            }
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                // Reverse the maximal LTR slice and convert SI-1452 `/` -> `.` inside numeric runs.
+                for &lc in chars[start..end_ltr].iter().rev() {
+                    if lc == '/' {
+                        out.push('.');
+                    } else {
+                        out.push(lc);
+                    }
+                }
+                i = end_ltr;
+            } else {
+                // Map SI-1452 Hebrew key (special-case `/` between Hebrew letters/space as `.`).
+                let mapped = if ch == '/' {
+                    '.'
+                } else {
+                    si1452_char_to_hebrew(ch)
+                };
+                out.push(mapped);
+                i += 1;
+            }
+        }
+        Some(out)
+    } else {
+        // Non-mirrored visual-order SI-1452 SHX font: map keys left-to-right, then convert
+        // visual order to logical reading order.
+        let mut mapped = String::with_capacity(raw.len() * 2);
+        for &ch in &chars {
+            if ch == '/' {
+                mapped.push('.');
+            } else {
+                mapped.push(si1452_char_to_hebrew(ch));
+            }
+        }
+        Some(crate::bidi::visual_to_logical_hebrew(&mapped))
+    }
+}
+
 fn append_uplus(out: &mut Vec<u8>, ch: char) {
     let cp = ch as u32;
     if cp <= 0xFFFF {

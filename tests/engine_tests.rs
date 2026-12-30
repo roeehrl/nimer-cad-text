@@ -1163,3 +1163,85 @@ fn test_builtin_font_all_hebrew_letters_and_required_symbols_no_missing_box() {
         );
     }
 }
+
+#[test]
+fn test_israeli_7bit_shx_font_detection_and_decoding() {
+    use nimer_cad_text::{decode_israeli_7bit_shx_text, is_israeli_7bit_shx_font, EditableText};
+
+    assert!(is_israeli_7bit_shx_font("SIVAN_M"));
+    assert!(is_israeli_7bit_shx_font("sivan_m.shx"));
+    assert!(is_israeli_7bit_shx_font("C:\\Fonts\\MORAN_M.shx"));
+    assert!(is_israeli_7bit_shx_font("SIMPHEB"));
+    assert!(is_israeli_7bit_shx_font("hebtxt"));
+    assert!(is_israeli_7bit_shx_font("HEB2"));
+    assert!(is_israeli_7bit_shx_font("michal_m.shx"));
+    assert!(is_israeli_7bit_shx_font("oron.shx"));
+    assert!(!is_israeli_7bit_shx_font("arial.ttf"));
+    assert!(!is_israeli_7bit_shx_font("Miriam.ttf"));
+    assert!(!is_israeli_7bit_shx_font("txt.shx"));
+    assert!(!is_israeli_7bit_shx_font("simplex"));
+
+    // Mirrored (`_m` / flag bit 2) Israeli SI-1452 SHX strings
+    assert_eq!(
+        decode_israeli_7bit_shx_text("p/ tufk", "SIVAN_M", 2).as_deref(),
+        Some("פ. אוכל")
+    );
+    assert_eq!(
+        decode_israeli_7bit_shx_text("eu emv prdukv", "SIVAN_M", 2).as_deref(),
+        Some("קו קצה פרגולה")
+    );
+    assert_eq!(
+        decode_israeli_7bit_shx_text("xuko", "SIVAN_M", 2).as_deref(),
+        Some("סולם")
+    );
+    assert_eq!(
+        decode_israeli_7bit_shx_text("01/1+ = H", "SIVAN_M", 2).as_deref(),
+        Some("H = +1.10")
+    );
+    assert_eq!(
+        decode_israeli_7bit_shx_text("ngev gs 90/1+", "SIVAN_M", 2).as_deref(),
+        Some("מעקה עד +1.09")
+    );
+    assert_eq!(
+        decode_israeli_7bit_shx_text("eun, ereg", "MORAN_M", 2).as_deref(),
+        Some("קומת קרקע")
+    );
+    assert_eq!(
+        decode_israeli_7bit_shx_text("j/ ahbv nn\"s", "SIVAN_M", 2).as_deref(),
+        Some("ח. שינה ממ\"ד")
+    );
+    assert_eq!(
+        decode_israeli_7bit_shx_text("nrpx,", "SIVAN_M", 2).as_deref(),
+        Some("מרפסת")
+    );
+    assert_eq!(
+        decode_israeli_7bit_shx_text("ncutv", "sivan_m", 2).as_deref(),
+        Some("מבואה")
+    );
+    assert_eq!(
+        decode_israeli_7bit_shx_text("jzh, ngrch, eb\"n 001 : 1", "MORAN_M", 2).as_deref(),
+        Some("חזית מערבית קנ\"מ 1 : 100")
+    );
+
+    // Visual-order non-mirrored SHX font (`SIMPHEB`, flag 0)
+    assert_eq!(
+        decode_israeli_7bit_shx_text("vbha /j", "SIMPHEB", 0).as_deref(),
+        Some("ח. שינה")
+    );
+
+    // Ambiguous `heb`/`hebtxt` must NOT corrupt English or area formulas
+    assert_eq!(decode_israeli_7bit_shx_text("h=+2.30", "HEB", 0), None);
+    assert_eq!(
+        decode_israeli_7bit_shx_text("9.53 x 2.86 = 27.42", "HEB", 0),
+        None
+    );
+    assert_eq!(decode_israeli_7bit_shx_text("ROOM 1", "hebtxt", 0), None);
+    assert_eq!(decode_israeli_7bit_shx_text("1234", "SIVAN_M", 2), None);
+    // Already-Unicode Hebrew must never be remapped
+    assert_eq!(decode_israeli_7bit_shx_text("חדר שינה", "SIVAN_M", 2), None);
+
+    // Untouched bytes round-trip guarantee remains intact
+    let raw = b"p/ tufk";
+    let editable = EditableText::from_bytes(raw, nimer_cad_text::CodePageHint::Auto);
+    assert_eq!(editable.to_storage_bytes(), raw);
+}
