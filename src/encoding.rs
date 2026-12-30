@@ -78,8 +78,19 @@ impl EditableText {
     /// `bytes` verbatim for untouched round-trip output.
     pub fn from_bytes(bytes: &[u8], hint: CodePageHint) -> Self {
         let (decoded_codepage, detected_encoding) = decode_raw_codepage(bytes, hint);
+        let escape_hint = match hint {
+            CodePageHint::Auto => match detected_encoding {
+                DetectedEncoding::Windows1255 => CodePageHint::Windows1255,
+                DetectedEncoding::Dos862 | DetectedEncoding::Dos862ViaCp1252 => {
+                    CodePageHint::Dos862
+                }
+                DetectedEncoding::Windows1252 => CodePageHint::Windows1252,
+                DetectedEncoding::Ascii | DetectedEncoding::Utf8 => CodePageHint::Auto,
+            },
+            other => other,
+        };
         let (after_escapes, had_unicode_escapes, had_cif_escapes) =
-            expand_cad_escape_sequences(&decoded_codepage);
+            expand_cad_escape_sequences_with_hint(&decoded_codepage, escape_hint);
         Self {
             original_bytes: bytes.to_vec(),
             raw_string: after_escapes,
@@ -253,8 +264,12 @@ pub fn decode_raw_codepage(bytes: &[u8], hint: CodePageHint) -> (String, Detecte
     }
 
     // 2. Check high bytes:
-    //    - DOS-862 Hebrew letters live in 0x80..=0x9A (plus 0x9E = '±' in Israeli SHX fonts).
-    //    - Windows-1255 Hebrew letters live in 0xE0..=0xFA (plus niqqud/punctuation in 0xC0..=0xDF, 0xA4='₪', 0xB0='°', 0xB1='±').
+    //    - DOS-862 Hebrew letters live in 0x80..=0x9A (plus 0x9E = '±', 0xED = '⌀', 0xF1 = '±',
+    //      0xF8 = '°', 0xFD = '²' in Israeli SHX fonts).
+    //    - Windows-1255 Hebrew letters live in 0xE0..=0xFA (plus niqqud/punctuation in 0xC0..=0xD8,
+    //      0xA4='₪', 0xB0='°', 0xB1='±').
+    //    - Several bytes in 0x80..=0x9F are unassigned in Windows-1255 while representing valid
+    //      DOS-862 Hebrew letters or '±' (0x81, 0x8A, 0x8C..=0x90, 0x9A, 0x9C..=0x9F).
     let high_bytes: Vec<u8> = bytes.iter().copied().filter(|&b| b >= 0x80).collect();
     let dos_hebrew_count = high_bytes
         .iter()
@@ -264,42 +279,124 @@ pub fn decode_raw_codepage(bytes: &[u8], hint: CodePageHint) -> (String, Detecte
         .iter()
         .filter(|&&b| (0xE0..=0xFA).contains(&b))
         .count();
+    let cp1255_unassigned_count = high_bytes
+        .iter()
+        .filter(|&&b| {
+            matches!(
+                b,
+                0x81 | 0x8A | 0x8C..=0x90 | 0x9A | 0x9C..=0x9F | 0xD9..=0xDF | 0xFB | 0xFC | 0xFF
+            )
+        })
+        .count();
+    let is_cp1252_punct_only = cp1255_unassigned_count == 0
+        && cp1255_hebrew_count == 0
+        && dos_hebrew_count == 1
+        && high_bytes.iter().all(|&b| {
+            matches!(
+                b,
+                0x80 | 0x85 | 0x91..=0x97 | 0x99 | 0xA0..=0xBF
+            )
+        });
+    let all_dos_ext_bytes = high_bytes.iter().all(|&b| {
+        (0x80..=0x9A).contains(&b)
+            || matches!(
+                b,
+                0x9E | 0xED | 0xF1 | 0xF2 | 0xF3 | 0xF6 | 0xF7 | 0xF8 | 0xFB | 0xFD
+            )
+    });
 
-    if dos_hebrew_count > 0
-        && high_bytes
+    if !is_cp1252_punct_only
+        && dos_hebrew_count > 0
+        && (high_bytes
             .iter()
-            .all(|&b| b <= 0x9E || b == 0xF1 || b == 0xF8)
+            .all(|&b| (0x80..=0x9A).contains(&b) || matches!(b, 0x9E | 0xF1 | 0xF8 | 0xFD))
+            || (all_dos_ext_bytes
+                && (cp1255_unassigned_count > 0 || dos_hebrew_count > cp1255_hebrew_count)))
     {
         return (decode_cp862(bytes), DetectedEncoding::Dos862);
     }
     if cp1255_hebrew_count > 0 {
         return (decode_cp1255(bytes), DetectedEncoding::Windows1255);
     }
-    if dos_hebrew_count > cp1255_hebrew_count && dos_hebrew_count * 2 >= high_bytes.len() {
+    if !is_cp1252_punct_only
+        && dos_hebrew_count > cp1255_hebrew_count
+        && dos_hebrew_count * 2 >= high_bytes.len()
+    {
         return (decode_cp862(bytes), DetectedEncoding::Dos862);
     }
 
     (decode_cp1252(bytes), DetectedEncoding::Windows1252)
 }
 
-/// Expand `\U+XXXX` Unicode escapes and `\M+nXXXX` CIF escapes inside a CAD string.
+/// Expand `\U+XXXX` Unicode escapes, `\M+nXXXX` CIF escapes, and RTF/MTEXT `\'hh` hex escapes
+/// inside a CAD string.
 ///
 /// Honors double-backslash `\\` (so `\\U+05D0` is an escaped backslash followed by literal `U+05D0`).
 pub fn expand_cad_escape_sequences(input: &str) -> (String, bool, bool) {
+    expand_cad_escape_sequences_with_hint(input, CodePageHint::Auto)
+}
+
+/// Expand `\U+XXXX` Unicode escapes, `\M+nXXXX` CIF escapes, and RTF/MTEXT `\'hh` hex escapes
+/// respecting an initial [`CodePageHint`] and any inline `\ansicpgNNN` directive.
+pub fn expand_cad_escape_sequences_with_hint(
+    input: &str,
+    hint: CodePageHint,
+) -> (String, bool, bool) {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
     let mut had_uplus = false;
     let mut had_cif = false;
+    let mut active_hint = hint;
 
     while i < bytes.len() {
         if bytes[i] == b'\\' {
-            // Count consecutive backslashes? Wait: in MTEXT `\\` is an escaped literal backslash,
-            // so we must keep `\\` intact as `\\` for the MTEXT parser rather than consuming one backslash!
+            // Keep MTEXT `\\` intact as `\\` for the MTEXT parser rather than consuming one backslash.
             if i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
                 out.push_str("\\\\");
                 i += 2;
                 continue;
+            }
+
+            // Detect inline `\ansicpgNNN` (case-insensitive) to select code page for subsequent `\'hh`.
+            // Keep the token in `out` so untouched serialization / MTEXT parser can preserve it.
+            if i + 8 <= bytes.len() && bytes[i + 1..i + 8].eq_ignore_ascii_case(b"ansicpg") {
+                let mut j = i + 8;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > i + 8 {
+                    match &input[i + 8..j] {
+                        "1255" => active_hint = CodePageHint::Windows1255,
+                        "862" => active_hint = CodePageHint::Dos862,
+                        "1252" => active_hint = CodePageHint::Windows1252,
+                        "65001" => active_hint = CodePageHint::Utf8,
+                        _ => {}
+                    }
+                    out.push_str(&input[i..j]);
+                    i = j;
+                    continue;
+                }
+            }
+
+            // Check RTF/MTEXT `\'hh` hex escape runs (e.g. `\'e7\'e3\'f8`).
+            if i + 4 <= bytes.len() && bytes[i + 1] == b'\'' {
+                if let Some(first_byte) = parse_hex2(&bytes[i + 2..i + 4]) {
+                    let mut hex_run = vec![first_byte];
+                    let mut j = i + 4;
+                    while j + 4 <= bytes.len() && bytes[j] == b'\\' && bytes[j + 1] == b'\'' {
+                        if let Some(b) = parse_hex2(&bytes[j + 2..j + 4]) {
+                            hex_run.push(b);
+                            j += 4;
+                        } else {
+                            break;
+                        }
+                    }
+                    let (decoded, _) = decode_raw_codepage(&hex_run, active_hint);
+                    out.push_str(&decoded);
+                    i = j;
+                    continue;
+                }
             }
 
             // Check \U+XXXX or \u+XXXX (7 ASCII bytes total: `\`, `U`, `+`, 4 hex digits).
@@ -363,13 +460,14 @@ pub fn expand_cad_escape_sequences(input: &str) -> (String, bool, bool) {
 }
 
 /// Expand single-line CAD `%%` control codes:
-/// - `%%c` / `%%C` -> `∅` (`U+2300` diameter)
+/// - `%%c` / `%%C` -> `∅` (`U+2205` diameter)
 /// - `%%d` / `%%D` -> `°` (`U+00B0` degree)
 /// - `%%p` / `%%P` -> `±` (`U+00B1` plus-minus)
 /// - `%%%` -> `%`
 /// - `%%u` / `%%U` -> underline toggle
 /// - `%%o` / `%%O` -> overline toggle
 /// - `%%k` / `%%K` -> strikethrough toggle
+/// - `%%158` (`0x9E`) -> `±` (Israeli CAD SHX convention; unassigned in Windows-1255)
 /// - `%%nnn` (1 to 3 decimal digits) -> character from CP1255 / Unicode code
 pub fn expand_cad_percent_codes(input: &str) -> ExpandedCadSpecials {
     let mut text = String::with_capacity(input.len());
@@ -435,7 +533,10 @@ pub fn expand_cad_percent_codes(input: &str) -> ExpandedCadSpecials {
                         val = val * 10 + (bytes[i + 2 + len] - b'0') as u32;
                         len += 1;
                     }
-                    let ch = if val <= 0xFF {
+                    let ch = if val == 158 {
+                        // Israeli CAD SHX byte 0x9E (unassigned in Windows-1255) denotes `±`
+                        '\u{00B1}'
+                    } else if val <= 0xFF {
                         cp1255_byte_to_char(val as u8)
                     } else {
                         char::from_u32(val).unwrap_or('\u{FFFD}')
@@ -453,6 +554,23 @@ pub fn expand_cad_percent_codes(input: &str) -> ExpandedCadSpecials {
     }
 
     ExpandedCadSpecials { text, toggles }
+}
+
+fn parse_hex2(slice: &[u8]) -> Option<u8> {
+    if slice.len() != 2 {
+        return None;
+    }
+    let mut acc: u8 = 0;
+    for &b in slice {
+        let digit = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        acc = (acc << 4) | digit;
+    }
+    Some(acc)
 }
 
 fn parse_hex4(slice: &[u8]) -> Option<u16> {
@@ -706,7 +824,7 @@ pub fn cp862_byte_to_char(b: u8) -> char {
         0xEA => '\u{03A9}', // Ω
         0xEB => '\u{03B4}', // δ
         0xEC => '\u{221E}', // ∞
-        0xED => '\u{03C6}', // φ -> diameter/phi
+        0xED => '\u{2300}', // ⌀ diameter symbol (CAD DOS-862 convention)
         0xEE => '\u{03B5}', // ε
         0xEF => '\u{2229}', // ∩
         0xF0 => '\u{2261}', // ≡
@@ -801,8 +919,12 @@ pub fn try_recover_dos862_from_cp1252_str(s: &str) -> Option<String> {
                 dos_letters += 1;
             }
         } else if (ch as u32) >= 0x80 {
-            // An incompatible non-ASCII character outside DOS-862 Hebrew range (`°`, `±` allowed).
-            if ch != '\u{00B0}' && ch != '\u{00B1}' {
+            // An incompatible non-ASCII character outside DOS-862 Hebrew range
+            // (allow common CAD symbols `°`, `±`, `²`, `⌀`, `∅`, `Ø`).
+            if !matches!(
+                ch,
+                '\u{00B0}' | '\u{00B1}' | '\u{00B2}' | '\u{2300}' | '\u{2205}' | '\u{00D8}'
+            ) {
                 return None;
             }
         } else if ch.is_ascii_alphabetic() {
@@ -881,6 +1003,10 @@ fn encode_cp1255_with_uplus(s: &str) -> Vec<u8> {
             out.push(0xD8);
         } else if ch == '\u{05BE}' {
             out.push(0xCE);
+        } else if ch == '\u{2013}' {
+            out.push(0x96);
+        } else if ch == '\u{2014}' {
+            out.push(0x97);
         } else if ('\u{00A0}'..='\u{00BF}').contains(&ch) {
             out.push(ch as u8);
         } else {
@@ -903,6 +1029,8 @@ fn encode_cp862_with_uplus(s: &str) -> Vec<u8> {
             out.push(0xF8);
         } else if ch == '\u{00B2}' {
             out.push(0xFD);
+        } else if matches!(ch, '\u{2300}' | '\u{2205}' | '\u{00D8}') {
+            out.push(0xED);
         } else {
             append_uplus(&mut out, ch);
         }

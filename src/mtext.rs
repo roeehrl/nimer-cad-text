@@ -427,13 +427,17 @@ fn collect_plain_text(nodes: &[MTextNode], out: &mut String) {
                 bottom,
                 divider,
             } => {
-                let sep = match divider {
-                    StackDivider::HorizontalBar | StackDivider::DiagonalSlash => '/',
-                    StackDivider::ToleranceNoBar => ' ',
-                };
-                out.push_str(&expand_cad_percent_codes(top).text);
-                out.push(sep);
-                out.push_str(&expand_cad_percent_codes(bottom).text);
+                let t = expand_cad_percent_codes(top).text;
+                let b = expand_cad_percent_codes(bottom).text;
+                out.push_str(&t);
+                if matches!(divider, StackDivider::ToleranceNoBar) {
+                    if !t.is_empty() && !b.is_empty() {
+                        out.push(' ');
+                    }
+                } else {
+                    out.push('/');
+                }
+                out.push_str(&b);
             }
             _ => {}
         }
@@ -601,7 +605,7 @@ fn parse_mtext_block(raw: &str, pos: &mut usize, stop_at_brace: bool) -> Vec<MTe
                     let s = *pos;
                     *pos += 2;
                     let arg_start = *pos;
-                    while *pos < bytes.len() && bytes[*pos] != b';' {
+                    while *pos < bytes.len() && bytes[*pos] != b';' && bytes[*pos] != b'}' {
                         *pos += 1;
                     }
                     let arg = &raw[arg_start..*pos];
@@ -618,9 +622,33 @@ fn parse_mtext_block(raw: &str, pos: &mut usize, stop_at_brace: bool) -> Vec<MTe
                     continue;
                 }
                 _ => {
-                    // Unrecognized escape: preserve verbatim
+                    // Handle multi-character RTF/MTEXT header directives like `\ansicpg1255`
+                    // cleanly so they are preserved verbatim without leaking into plain text.
                     flush_text(&mut nodes, &mut text_start, &mut text_buf, *pos);
                     let s = *pos;
+                    if *pos + 8 <= bytes.len()
+                        && bytes[*pos + 1..*pos + 8].eq_ignore_ascii_case(b"ansicpg")
+                    {
+                        let mut j = *pos + 8;
+                        while j < bytes.len() && bytes[j].is_ascii_digit() {
+                            j += 1;
+                        }
+                        if j > *pos + 8 {
+                            if j < bytes.len() && bytes[j] == b' ' {
+                                j += 1;
+                            }
+                            *pos = j;
+                            nodes.push(MTextNode {
+                                node: MTextNodeKind::UnknownCode {
+                                    code: raw[s..*pos].to_string(),
+                                },
+                                raw_span: s..*pos,
+                                untouched_raw: Some(raw[s..*pos].to_string()),
+                            });
+                            continue;
+                        }
+                    }
+                    // Unrecognized single-character escape: preserve verbatim
                     let ch = raw[*pos + 1..].chars().next().unwrap();
                     *pos += 1 + ch.len_utf8();
                     nodes.push(MTextNode {
@@ -657,13 +685,13 @@ fn parse_semicolon_command(cmd: u8, arg: &str, full_raw: &str) -> MTextNodeKind 
             let mut charset = None;
             let mut pitch_and_family = None;
             for flag in parts {
-                if let Some(rest) = flag.strip_prefix('b') {
+                if let Some(rest) = flag.strip_prefix(['b', 'B']) {
                     bold = rest.trim() != "0";
-                } else if let Some(rest) = flag.strip_prefix('i') {
+                } else if let Some(rest) = flag.strip_prefix(['i', 'I']) {
                     italic = rest.trim() != "0";
-                } else if let Some(rest) = flag.strip_prefix('c') {
+                } else if let Some(rest) = flag.strip_prefix(['c', 'C']) {
                     charset = rest.trim().parse::<u32>().ok();
-                } else if let Some(rest) = flag.strip_prefix('p') {
+                } else if let Some(rest) = flag.strip_prefix(['p', 'P']) {
                     pitch_and_family = rest.trim().parse::<u32>().ok();
                 }
             }
@@ -1884,15 +1912,17 @@ fn flatten_ast_to_paragraphs(
                 bottom,
                 divider,
             } => {
-                let sep = match divider {
-                    StackDivider::HorizontalBar | StackDivider::DiagonalSlash => '/',
-                    StackDivider::ToleranceNoBar => ' ',
-                };
                 let exp_top = expand_cad_percent_codes(top).text;
                 let exp_bot = expand_cad_percent_codes(bottom).text;
                 let plain_off = plain_text.len();
                 plain_text.push_str(&exp_top);
-                plain_text.push(sep);
+                if matches!(divider, StackDivider::ToleranceNoBar) {
+                    if !exp_top.is_empty() && !exp_bot.is_empty() {
+                        plain_text.push(' ');
+                    }
+                } else {
+                    plain_text.push('/');
+                }
                 plain_text.push_str(&exp_bot);
                 let plain_len = plain_text.len() - plain_off;
 

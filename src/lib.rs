@@ -67,7 +67,8 @@ pub use dimension::{
 };
 pub use encoding::{
     decode_cp1255, decode_cp862, decode_raw_codepage, expand_cad_escape_sequences,
-    expand_cad_percent_codes, CodePageHint, DetectedEncoding, EditableText,
+    expand_cad_escape_sequences_with_hint, expand_cad_percent_codes, CodePageHint,
+    DetectedEncoding, EditableText,
 };
 pub use mtext::{
     layout_mtext, layout_mtext_document, layout_single_text, AttachmentPoint, CadTextColor,

@@ -86,7 +86,16 @@ pub struct VisualRun {
 const VISUAL_HEBREW_FONTS: &[&str] = &[
     "hebtxt",
     "heb",
+    "heb1",
+    "heb2",
+    "hebtext",
+    "trhebtxt",
+    "hebpro",
     "hebrew",
+    "dimheb",
+    "simpheb",
+    "ausimpheb",
+    "oron",
     "oreon",
     "orion",
     "techno",
@@ -99,8 +108,15 @@ const VISUAL_HEBREW_FONTS: &[&str] = &[
 ];
 
 // Legacy Israeli keyboard-mapped ASCII SHX font stems (stored as lowercase QWERTY keys, drawn RTL).
-const KEYBOARD_HEBREW_FONTS: &[&str] =
-    &["sivan", "miryl", "mirym", "miriam_shx", "moran", "michal"];
+const KEYBOARD_HEBREW_FONTS: &[&str] = &[
+    "sivan",
+    "miryl",
+    "mirym",
+    "miriam",
+    "miriam_shx",
+    "moran",
+    "michal",
+];
 
 // Common English CAD abbreviations that must never be mistaken for Israeli keyboard-mapped Hebrew.
 const ENGLISH_CAD_ABBREVS: &[&str] = &[
@@ -115,8 +131,10 @@ const ENGLISH_CAD_ABBREVS: &[&str] = &[
 // חדר, שינה, מטבח, מרפסת, קנה, מידה) so words like "המוק" -> "קומה" are recognized immediately.
 const ARCHITECTURAL_HEBREW_LEXICON: &[&str] = &[
     "קומה",
+    "קומת",
     "קומות",
     "דירה",
+    "דירת",
     "דירות",
     "חדר",
     "חדרי",
@@ -129,6 +147,7 @@ const ARCHITECTURAL_HEBREW_LEXICON: &[&str] = &[
     "מסדרון",
     "פרוזדור",
     "שירותים",
+    "שירותי",
     "שירות",
     "רחצה",
     "מקלחת",
@@ -142,9 +161,11 @@ const ARCHITECTURAL_HEBREW_LEXICON: &[&str] = &[
     "מעלית",
     "מדרגות",
     "חניה",
+    "חניות",
     "כניסה",
     "לובי",
     "מבואה",
+    "מבואת",
     "גג",
     "רעפים",
     "מרתף",
@@ -211,7 +232,20 @@ const ARCHITECTURAL_HEBREW_LEXICON: &[&str] = &[
     "הריסה",
     "להריסה",
     "בניה",
+    "בניית",
     "לבניה",
+    "יחידה",
+    "יחידת",
+    "משרד",
+    "פיתוח",
+    "תשתיות",
+    "כביש",
+    "מדרכה",
+    "שביל",
+    "גדר",
+    "חומה",
+    "עולה",
+    "יורד",
     "צפון",
     "דרום",
     "מזרח",
@@ -249,7 +283,6 @@ const ARCHITECTURAL_HEBREW_LEXICON: &[&str] = &[
     "שוחה",
     "בור",
     "חלחול",
-    "חניה",
     "רמפה",
     "כבש",
     "נגיש",
@@ -315,9 +348,31 @@ fn font_stem_lower(name: &str) -> String {
         .to_string()
 }
 
+fn is_truetype_font_name(name: &str) -> bool {
+    let lower = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    lower.ends_with(".ttf") || lower.ends_with(".otf") || lower.ends_with(".ttc")
+}
+
 fn is_known_visual_font(ctx: &HebrewStyleContext) -> Option<String> {
-    for candidate in [&ctx.font_name, &ctx.style_name].into_iter().flatten() {
-        let stem = font_stem_lower(candidate);
+    if let Some(font_name) = &ctx.font_name {
+        if is_truetype_font_name(font_name) {
+            // An explicit TrueType/OpenType font stores logical Unicode text even when its
+            // CAD style happens to be named "HEB" or "HEBREW".
+            return None;
+        }
+        let stem = font_stem_lower(font_name);
+        if VISUAL_HEBREW_FONTS.iter().any(|&f| {
+            stem == f || stem.starts_with(&format!("{f}_")) || stem.starts_with(&format!("{f}-"))
+        }) {
+            return Some(stem);
+        }
+    }
+    if let Some(style_name) = &ctx.style_name {
+        let stem = font_stem_lower(style_name);
         if VISUAL_HEBREW_FONTS.iter().any(|&f| {
             stem == f || stem.starts_with(&format!("{f}_")) || stem.starts_with(&format!("{f}-"))
         }) {
@@ -328,8 +383,20 @@ fn is_known_visual_font(ctx: &HebrewStyleContext) -> Option<String> {
 }
 
 fn is_known_keyboard_font(ctx: &HebrewStyleContext) -> Option<String> {
-    for candidate in [&ctx.font_name, &ctx.style_name].into_iter().flatten() {
-        let stem = font_stem_lower(candidate);
+    if let Some(font_name) = &ctx.font_name {
+        if is_truetype_font_name(font_name) {
+            // TrueType fonts (e.g. `miriam.ttf`) are logical Unicode, never keyboard-mapped SHX.
+            return None;
+        }
+        let stem = font_stem_lower(font_name);
+        if KEYBOARD_HEBREW_FONTS.iter().any(|&f| {
+            stem == f || stem.starts_with(&format!("{f}_")) || stem.starts_with(&format!("{f}-"))
+        }) {
+            return Some(stem);
+        }
+    }
+    if let Some(style_name) = &ctx.style_name {
+        let stem = font_stem_lower(style_name);
         if KEYBOARD_HEBREW_FONTS.iter().any(|&f| {
             stem == f || stem.starts_with(&format!("{f}_")) || stem.starts_with(&format!("{f}-"))
         }) {
@@ -584,10 +651,13 @@ pub fn logical_line_to_visual(line: &str, force_base_rtl: Option<bool>) -> BidiL
     for idx in 0..orig_chars.len() {
         let (_, ch) = orig_chars[idx];
         let next_is_digit = idx + 1 < orig_chars.len() && orig_chars[idx + 1].1.is_ascii_digit();
-        let prev_is_alnum = idx > 0
-            && (orig_chars[idx - 1].1.is_ascii_alphanumeric()
-                || is_hebrew_letter(orig_chars[idx - 1].1));
-        if matches!(ch, '+' | '-' | '\u{2212}' | '\u{00B1}') && next_is_digit && !prev_is_alnum {
+        let prev_is_ascii_alnum = idx > 0 && orig_chars[idx - 1].1.is_ascii_alphanumeric();
+        if matches!(
+            ch,
+            '+' | '-' | '\u{2212}' | '\u{00B1}' | '\u{2300}' | '\u{2205}' | '\u{00D8}'
+        ) && next_is_digit
+            && !prev_is_ascii_alnum
+        {
             // Represent sign as ASCII digit '0' in the UAX #9 level resolver so it receives
             // the exact same EN numeric level (level 2 inside RTL) as the digits that follow it!
             // Note: paired brackets `(` and `)` surrounding `03.20` still behave identically under N0!
@@ -665,9 +735,11 @@ pub fn visual_to_logical_hebrew(visual: &str) -> String {
 
     while i < chars.len() {
         let ch = chars[i];
-        // Start of an LTR number / dimension / Latin run?
-        let starts_signed_num = matches!(ch, '+' | '-' | '\u{00B1}')
-            && i + 1 < chars.len()
+        // Start of an LTR number / diameter / dimension / Latin run?
+        let starts_signed_num = matches!(
+            ch,
+            '+' | '-' | '\u{2212}' | '\u{00B1}' | '\u{2300}' | '\u{2205}' | '\u{00D8}'
+        ) && i + 1 < chars.len()
             && chars[i + 1].is_ascii_digit();
         if ch.is_ascii_alphanumeric() || starts_signed_num {
             let start = i;
@@ -677,12 +749,22 @@ pub fn visual_to_logical_hebrew(visual: &str) -> String {
                 let keep_going = c.is_ascii_alphanumeric()
                     || (matches!(
                         c,
-                        '.' | ',' | ':' | '/' | '+' | '-' | '\u{00B1}' | '%' | '°' | '×' | '*'
+                        '.' | ','
+                            | ':'
+                            | '/'
+                            | '+'
+                            | '-'
+                            | '\u{2212}'
+                            | '\u{00B1}'
+                            | '%'
+                            | '°'
+                            | '×'
+                            | '*'
                     ) && i + 1 < chars.len()
                         && (chars[i + 1].is_ascii_alphanumeric()
                             || matches!(chars[i + 1], '%' | '°')))
                     || matches!(c, '%' | '°')
-                    || (matches!(c, '+' | '-' | '\u{00B1}') && start == i - 1);
+                    || (matches!(c, '+' | '-' | '\u{2212}' | '\u{00B1}') && start == i - 1);
                 if keep_going {
                     i += 1;
                 } else {
@@ -692,7 +774,7 @@ pub fn visual_to_logical_hebrew(visual: &str) -> String {
             // Check for trailing sign like `3.20+` in visual order (which logically means `+3.20`!)
             let mut run: String = chars[start..i].iter().collect();
             if i < chars.len()
-                && matches!(chars[i], '+' | '-' | '\u{00B1}')
+                && matches!(chars[i], '+' | '-' | '\u{2212}' | '\u{00B1}')
                 && run.chars().all(|c| c.is_ascii_digit() || c == '.')
             {
                 let sign = chars[i];

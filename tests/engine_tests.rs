@@ -10,6 +10,7 @@ use nimer_cad_text::dimension::{
     MultiLeaderContent, MultiLeaderSpec, TableCellSpec, TableSpec, TerminatorKind, ToleranceMode,
 };
 use nimer_cad_text::encoding::{
+    cp862_byte_to_char, expand_cad_escape_sequences, expand_cad_escape_sequences_with_hint,
     expand_cad_percent_codes, CodePageHint, DetectedEncoding, EditableText,
 };
 use nimer_cad_text::mtext::{
@@ -874,4 +875,291 @@ fn test_leaders_multileaders_and_rtl_schedule_table() {
         col0_x > col2_x,
         "in RTL schedule table, logical column 0 must be placed to the right of column 2: col0_x={col0_x}, col2_x={col2_x}"
     );
+}
+
+// ============================================================================
+// 7. Track 3 Deep Verification: Mixed CP862, Escapes, MTEXT, BiDi, Builtin Glyphs
+// ============================================================================
+
+#[test]
+fn test_mixed_dos862_symbols_and_short_israeli_strings() {
+    // Direct CP862 symbol mapping: 0x9E=±, 0xF1=±, 0xF8=°, 0xED=⌀
+    assert_eq!(cp862_byte_to_char(0x9E), '±');
+    assert_eq!(cp862_byte_to_char(0xF1), '±');
+    assert_eq!(cp862_byte_to_char(0xF8), '°');
+    assert_eq!(cp862_byte_to_char(0xED), '⌀');
+
+    // Mixed DOS-862 Hebrew + 0x9E (±), 0xF1 (±), 0xF8 (°), and 0xED (⌀ diameter)
+    // Visual "המוק" (0x84, 0x8E, 0x85, 0x97) + " ±0.00 ±0.02 90° ⌀16"
+    let raw_mixed = vec![
+        0x84, 0x8E, 0x85, 0x97, b' ', 0x9E, b'0', b'.', b'0', b'0', b' ', 0xF1, b'0', b'.', b'0',
+        b'2', b' ', b'9', b'0', 0xF8, b' ', 0xED, b'1', b'6',
+    ];
+    let decoded = EditableText::from_bytes(&raw_mixed, CodePageHint::Auto);
+    assert_eq!(decoded.detected_encoding(), DetectedEncoding::Dos862);
+    assert_eq!(decoded.raw_string(), "המוק ±0.00 ±0.02 90° ⌀16");
+    assert_eq!(decoded.to_storage_bytes(), raw_mixed);
+
+    // Edited DOS-862 round-trip with ⌀ symbol
+    let mut editable_dos =
+        EditableText::from_bytes(&[0x84, 0x8E, 0x85, 0x97], CodePageHint::Dos862);
+    editable_dos.set_text("⌀16 ±0.00 90°");
+    assert_eq!(
+        editable_dos.to_storage_bytes(),
+        vec![0xED, b'1', b'6', b' ', 0x9E, b'0', b'.', b'0', b'0', b' ', b'9', b'0', 0xF8]
+    );
+
+    // Short Israeli strings in UTF-8 must remain UTF-8 (never misclassified as DOS-862 mojibake)
+    for s in ["ח.שינה", "ממ״ד", "קומה 4", "שטח 12.5"] {
+        let ed = EditableText::from_bytes(s.as_bytes(), CodePageHint::Auto);
+        assert_eq!(
+            ed.detected_encoding(),
+            DetectedEncoding::Utf8,
+            "string: {s}"
+        );
+        assert_eq!(ed.raw_string(), s);
+    }
+
+    // Short Israeli strings in Windows-1255 must classify accurately as Windows-1255
+    let cp1255_cases: &[(&[u8], &str)] = &[
+        (&[0xE7, b'.', 0xF9, 0xE9, 0xF0, 0xE4], "ח.שינה"),
+        (&[0xEE, 0xEE, 0xD8, 0xE3], "ממ״ד"),
+        (&[0xF7, 0xE5, 0xEE, 0xE4, b' ', b'4'], "קומה 4"),
+        (
+            &[0xF9, 0xE8, 0xE7, b' ', b'1', b'2', b'.', b'5'],
+            "שטח 12.5",
+        ),
+    ];
+    for &(raw, expected) in cp1255_cases {
+        let ed = EditableText::from_bytes(raw, CodePageHint::Auto);
+        assert_eq!(
+            ed.detected_encoding(),
+            DetectedEncoding::Windows1255,
+            "expected CP1255 for {expected}"
+        );
+        assert_eq!(ed.raw_string(), expected);
+        assert_eq!(ed.to_storage_bytes(), raw);
+    }
+
+    // Single CP1252/CP1255 punctuation bytes must NOT be misclassified as DOS-862 Hebrew
+    let en_dash = EditableText::from_bytes(&[b'1', b'0', 0x96, b'2', b'0'], CodePageHint::Auto);
+    assert_eq!(en_dash.detected_encoding(), DetectedEncoding::Windows1252);
+    assert_eq!(en_dash.raw_string(), "10–20");
+
+    let tm = EditableText::from_bytes(&[b'A', b'C', b'M', b'E', 0x99], CodePageHint::Auto);
+    assert_eq!(tm.detected_encoding(), DetectedEncoding::Windows1252);
+    assert_eq!(tm.raw_string(), "ACME™");
+}
+
+#[test]
+fn test_escapes_cif_planes_case_insensitive_uplus_and_rtf_hex() {
+    // Case-insensitive \U+XXXX / \u+XXXX and \M+1XXXX..\M+5XXXX
+    let (expanded, had_u, had_c) = expand_cad_escape_sequences(
+        "\\u+05e7\\U+05D5\\u+05de\\U+05D4 \\M+1817D \\m+5a1e3 \\M+21234 \\M+31234 \\M+41234",
+    );
+    assert!(had_u);
+    assert!(had_c);
+    assert!(expanded.starts_with("קומה ± ° "));
+    assert_eq!(expanded.chars().count(), "קומה ± ° ".chars().count() + 5);
+
+    // RTF/MTEXT \'hh hex escapes with inline \ansicpg1255 directive
+    let (rtf_he, _, _) =
+        expand_cad_escape_sequences("{\\ansicpg1255 \\'e7\\'e3\\'f8 \\'f9\\'E9\\'F0\\'E4}");
+    assert_eq!(rtf_he, "{\\ansicpg1255 חדר שינה}");
+    // Parsing that through MTextDocument must strip \ansicpg1255 cleanly from plain_text while preserving raw
+    let doc = MTextDocument::parse(&rtf_he);
+    assert_eq!(doc.plain_text(), "חדר שינה");
+    assert_eq!(doc.serialize(), rtf_he);
+
+    // \'hh respecting explicit CodePageHint::Windows1255 and CodePageHint::Dos862
+    let (he_1255, _, _) =
+        expand_cad_escape_sequences_with_hint("\\'f7\\'e5\\'ee\\'e4 4", CodePageHint::Windows1255);
+    assert_eq!(he_1255, "קומה 4");
+
+    let (he_862, _, _) = expand_cad_escape_sequences_with_hint(
+        "\\'84\\'8e\\'85\\'97 \\'9e0.00",
+        CodePageHint::Dos862,
+    );
+    assert_eq!(he_862, "המוק ±0.00");
+
+    // Escaped backslash \\'e7 must NOT be decoded as a hex escape
+    let (escaped, _, _) =
+        expand_cad_escape_sequences_with_hint("\\\\'e7", CodePageHint::Windows1255);
+    assert_eq!(escaped, "\\\\'e7");
+
+    // %%p/%%P -> ±, %%d/%%D -> °, %%c/%%C -> ∅, %%158 -> ± (Israeli SHX 0x9E)
+    let p = expand_cad_percent_codes("%%p0.01 %%P0.02 %%d %%D %%c %%C %%1580.00");
+    assert_eq!(p.text, "±0.01 ±0.02 ° ° ∅ ∅ ±0.00");
+}
+
+#[test]
+fn test_mtext_all_inline_control_codes_and_hebrew_preservation() {
+    let raw = concat!(
+        "\\A1;\\C2;\\c16711680;",
+        "\\fArial|B1|I1|C177|P34;\\H1.5x;\\W0.9;\\T1.1;\\Q12;",
+        "\\pqr,i2,l1,r0.5,t10,20;",
+        "{\\Fsimplex.shx;\\L\\O\\Kקומה\\l\\o\\k\\~+6.60}\\P",
+        "\\S1/2; \\S3#4; \\S+0.05^-0.02; \\S+0.00^; \\\\ \\{ח.שינה\\}"
+    );
+    let doc = MTextDocument::parse(raw);
+    assert_eq!(doc.serialize(), raw);
+    assert_eq!(
+        doc.plain_text(),
+        "קומה\u{00A0}+6.60\n1/2 3/4 +0.05 -0.02 +0.00 \\ {ח.שינה}"
+    );
+
+    // Missing semicolon inside braces must NOT swallow closing brace or following text
+    let malformed = "{\\H2.5}קומה 4";
+    let doc_mal = MTextDocument::parse(malformed);
+    assert_eq!(doc_mal.plain_text(), "קומה 4");
+    assert_eq!(doc_mal.serialize(), malformed);
+}
+
+#[test]
+fn test_bidi_logical_visual_keyboard_and_number_preservation() {
+    let ctx = HebrewStyleContext::default();
+
+    // Logical Hebrew phrases
+    for (input, expected_visual) in [
+        ("ח.שינה", "הניש.ח"),
+        ("ממ״ד", "ד״ממ"),
+        ("קומת קרקע", "עקרק תמוק"),
+        ("דירה 3", "3 הריד"),
+        ("מפלס +6.60", "+6.60 סלפמ"),
+        ("מפלס -1.20", "-1.20 סלפמ"),
+        ("מפלס ±0.00", "±0.00 סלפמ"),
+        ("קרקע±0.00", "±0.00עקרק"),
+        ("מפלס+6.60", "+6.60סלפמ"),
+        ("מרתף-1.20", "-1.20ףתרמ"),
+        ("צינור ⌀16", "⌀16 רוניצ"),
+        ("ברזל Ø12", "Ø12 לזרב"),
+    ] {
+        let r = detect_hebrew_order(input, &ctx);
+        assert_eq!(
+            r.order,
+            HebrewStorageOrder::Logical,
+            "expected Logical for {input:?}, got {:?} ({:?})",
+            r.order,
+            r.reasons
+        );
+        assert!(!r.visual_order_detected);
+        assert_eq!(r.logical_text, input);
+        assert_eq!(r.visual_display_text, expected_visual, "input: {input:?}");
+    }
+
+    // Visual-order Hebrew phrases
+    for (visual, expected_logical) in [
+        ("הניש.ח", "ח.שינה"),
+        ("ד״ממ", "ממ״ד"),
+        ("עקרק תמוק", "קומת קרקע"),
+        ("3 הריד", "דירה 3"),
+        ("6.60+ סלפמ", "מפלס +6.60"),
+        ("1.20− סלפמ", "מפלס −1.20"),
+        ("⌀16 רוניצ", "צינור ⌀16"),
+    ] {
+        let r = detect_hebrew_order(visual, &ctx);
+        assert_eq!(
+            r.order,
+            HebrewStorageOrder::VisualRtl,
+            "expected VisualRtl for {visual:?}, got {:?} ({:?})",
+            r.order,
+            r.reasons
+        );
+        assert!(r.visual_order_detected);
+        assert_eq!(r.logical_text, expected_logical, "visual: {visual:?}");
+        assert_eq!(r.visual_display_text, visual);
+    }
+
+    // Style named "HEB" paired with a TrueType font MUST stay Logical (common in real DXFs)
+    let heb_ttf_ctx = HebrewStyleContext {
+        font_name: Some("arial.ttf".to_string()),
+        style_name: Some("HEB".to_string()),
+        ..Default::default()
+    };
+    let r_ttf = detect_hebrew_order("עולה", &heb_ttf_ctx);
+    assert_eq!(r_ttf.order, HebrewStorageOrder::Logical);
+    assert!(!r_ttf.visual_order_detected);
+
+    // miriam.ttf is a logical TrueType font, NOT keyboard-mapped SHX
+    let miriam_ttf_ctx = HebrewStyleContext {
+        font_name: Some("miriam.ttf".to_string()),
+        ..Default::default()
+    };
+    let r_mt = detect_hebrew_order("PLAN 1:50", &miriam_ttf_ctx);
+    assert_eq!(r_mt.order, HebrewStorageOrder::NoHebrew);
+
+    // All Israeli keyboard-mapped SHX fonts
+    for font in [
+        "sivan.shx",
+        "miryl.shx",
+        "mirym.shx",
+        "miriam.shx",
+        "michal.shx",
+        "moran.shx",
+    ] {
+        let kb_ctx = HebrewStyleContext {
+            font_name: Some(font.to_string()),
+            ..Default::default()
+        };
+        let det = detect_hebrew_order("eunv 05:1", &kb_ctx);
+        assert_eq!(
+            det.order,
+            HebrewStorageOrder::VisualKeyboardMapped,
+            "font: {font}"
+        );
+        assert_eq!(det.logical_text, "קומה 1:50", "font: {font}");
+    }
+
+    // Known legacy visual-order SHX fonts (including real-world Israeli names)
+    for font in ["hebtxt.shx", "oron.shx", "dimheb.shx", "simpheb.shx"] {
+        let vis_ctx = HebrewStyleContext {
+            font_name: Some(font.to_string()),
+            ..Default::default()
+        };
+        let det = detect_hebrew_order("םולש", &vis_ctx);
+        assert_eq!(det.order, HebrewStorageOrder::VisualRtl, "font: {font}");
+        assert_eq!(det.logical_text, "שלום", "font: {font}");
+    }
+
+    // Multi-digit numbers, decimals, ratios, and signed spot elevations must NEVER be mirrored
+    for num in [
+        "577", "4.21", "+6.60", "-1.20", "±0.00", "1:50", "102", "1142",
+    ] {
+        let vis_rtl = logical_line_to_visual(num, Some(true)).visual_text();
+        assert_eq!(vis_rtl, num, "RTL line mirrored number {num:?}");
+        let vis_ltr = logical_line_to_visual(num, Some(false)).visual_text();
+        assert_eq!(vis_ltr, num, "LTR line mirrored number {num:?}");
+        let back = nimer_cad_text::bidi::visual_to_logical_hebrew(num);
+        assert_eq!(back, num, "visual_to_logical mirrored number {num:?}");
+    }
+}
+
+#[test]
+fn test_builtin_font_all_hebrew_letters_and_required_symbols_no_missing_box() {
+    // Missing-glyph fallback signature (sentinel unassigned private-use char U+E000)
+    let fallback = render_builtin_glyph('\u{E000}', FontWidthProfile::ShxHebrew, 2.5, 1.0, 0.0);
+    assert!(!fallback.polylines.is_empty());
+
+    // All 27 Hebrew letters U+05D0..=U+05EA including final ך ם ן ף ץ
+    for cp in 0x05D0u32..=0x05EAu32 {
+        let ch = char::from_u32(cp).unwrap();
+        let g = render_builtin_glyph(ch, FontWidthProfile::ShxHebrew, 2.5, 1.0, 0.0);
+        assert!(!g.polylines.is_empty(), "missing strokes for {ch:?}");
+        assert_ne!(
+            g.polylines, fallback.polylines,
+            "Hebrew letter {ch:?} (U+{cp:04X}) fell back to missing-glyph box"
+        );
+    }
+
+    // Required punctuation, currency, math, and technical symbols
+    for sym in [
+        '׳', '״', '±', '°', '⌀', '∅', 'Ø', '₪', '²', '³', '×', '–', '—', '[', ']', '{', '}', 'φ',
+    ] {
+        let g = render_builtin_glyph(sym, FontWidthProfile::ShxHebrew, 2.5, 1.0, 0.0);
+        assert!(!g.polylines.is_empty(), "missing strokes for {sym:?}");
+        assert_ne!(
+            g.polylines, fallback.polylines,
+            "symbol {sym:?} fell back to missing-glyph box"
+        );
+    }
 }
