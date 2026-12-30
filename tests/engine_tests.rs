@@ -1245,3 +1245,77 @@ fn test_israeli_7bit_shx_font_detection_and_decoding() {
     let editable = EditableText::from_bytes(raw, nimer_cad_text::CodePageHint::Auto);
     assert_eq!(editable.to_storage_bytes(), raw);
 }
+
+#[test]
+fn israeli_encodings_mojibake_quotes_and_visual_normalization() {
+    use nimer_cad_text::{
+        decode_iso8859_8, normalize_hebrew_label, normalize_hebrew_quotes,
+        normalize_israeli_cad_text, strip_bidi_controls, try_recover_cp1255_from_cp1252_str,
+        CodePageHint, DetectedEncoding, EditableText, HebrewStyleContext,
+    };
+
+    // ISO-8859-8 Hebrew bytes: "שלום" (0xF9 0xEC 0xE5 0xED)
+    let iso_bytes = [0xF9u8, 0xEC, 0xE5, 0xED];
+    assert_eq!(decode_iso8859_8(&iso_bytes), "שלום");
+    let ed_iso = EditableText::from_bytes(&iso_bytes, CodePageHint::Iso8859_8);
+    assert_eq!(ed_iso.detected_encoding(), DetectedEncoding::Iso8859_8);
+    assert_eq!(ed_iso.raw_string(), "שלום");
+    assert_eq!(ed_iso.to_storage_bytes(), iso_bytes);
+
+    // Windows-1255 bytes mis-decoded as Latin-1/CP1252: "קומת קרקע", "ממ\"ד", "חדר רטוב"
+    let cp1255_floor = "÷åîú ÷ø÷ò";
+    assert_eq!(
+        try_recover_cp1255_from_cp1252_str(cp1255_floor).as_deref(),
+        Some("קומת קרקע")
+    );
+    let cp1255_mamad = "îî\"ã";
+    assert_eq!(
+        try_recover_cp1255_from_cp1252_str(cp1255_mamad).as_deref(),
+        Some("ממ\"ד")
+    );
+    let cp1255_wet = "çãø øèåá";
+    assert_eq!(
+        try_recover_cp1255_from_cp1252_str(cp1255_wet).as_deref(),
+        Some("חדר רטוב")
+    );
+
+    // European words must NOT be misclassified as CP1255 Hebrew mojibake
+    assert_eq!(try_recover_cp1255_from_cp1252_str("café"), None);
+    assert_eq!(try_recover_cp1255_from_cp1252_str("résumé"), None);
+    assert_eq!(try_recover_cp1255_from_cp1252_str("Straße"), None);
+    assert_eq!(try_recover_cp1255_from_cp1252_str("Büro"), None);
+
+    // \U+00xx escapes encoding DOS-862 Hebrew bytes: "ממד" = 0x8E 0x8E 0x83
+    let uplus_dos = EditableText::from_raw_str(r"\U+008E\U+008E\U+0083");
+    assert_eq!(uplus_dos.raw_string(), "ממד");
+
+    // BiDi control stripping and Hebrew double-apostrophe quote normalization
+    assert_eq!(
+        strip_bidi_controls("\u{200F}\u{202B}ממ\"ד\u{202C}\u{FEFF}"),
+        "ממ\"ד"
+    );
+    assert_eq!(
+        normalize_hebrew_quotes("ממ''ד קנ''מ מ''ר"),
+        "ממ\"ד קנ\"מ מ\"ר"
+    );
+    assert_eq!(
+        normalize_hebrew_quotes("don't ''literal''"),
+        "don't ''literal''"
+    );
+
+    // Full pipeline: visual RTL Hebrew stems, acronyms, trailing elevation signs, %%p
+    assert_eq!(normalize_hebrew_label("ד\"ממ"), "ממ\"ד");
+    assert_eq!(normalize_hebrew_label("ד''ממ"), "ממ\"ד");
+    assert_eq!(normalize_hebrew_label("בוטר רדח"), "חדר רטוב");
+    assert_eq!(normalize_hebrew_label("%%p0.00"), "±0.00");
+    assert_eq!(normalize_hebrew_label("3.06+"), "+3.06");
+    let ctx_visual = HebrewStyleContext {
+        font_name: Some("hebtxt.shx".to_string()),
+        ..Default::default()
+    };
+    let vis_res = normalize_israeli_cad_text("1:50 מ''נק", &ctx_visual);
+    assert!(vis_res.visual_order_detected);
+    assert_eq!(vis_res.logical_text, "קנ\"מ 1:50");
+    // Logical Hebrew stays untouched
+    assert_eq!(normalize_hebrew_label("קומת קרקע ±0.00"), "קומת קרקע ±0.00");
+}

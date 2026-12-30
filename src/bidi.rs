@@ -95,6 +95,8 @@ const VISUAL_HEBREW_FONTS: &[&str] = &[
     "dimheb",
     "simpheb",
     "ausimpheb",
+    "isoheb",
+    "eh",
     "oron",
     "oreon",
     "orion",
@@ -104,6 +106,7 @@ const VISUAL_HEBREW_FONTS: &[&str] = &[
     "simplex_heb",
     "hlv_heb",
     "shx_heb",
+    "shxheb",
     "david_shx",
 ];
 
@@ -298,6 +301,27 @@ const ARCHITECTURAL_HEBREW_LEXICON: &[&str] = &[
     "מילוט",
     "אש",
     "עשן",
+    "רטוב",
+    "הדף",
+    "שרוול",
+    "סינון",
+    "אוויר",
+    "אויר",
+    "מקלט",
+    "גלריה",
+    "עליית",
+    "מפולשת",
+    "תת",
+    "קרקעי",
+    "גזוזטרה",
+    "שצפ",
+    "שפפ",
+    "גרמושקה",
+    "היתר",
+    "מבאת",
+    "כביש",
+    "בריכה",
+    "חצר",
 ];
 
 #[inline]
@@ -404,6 +428,124 @@ fn is_known_keyboard_font(ctx: &HebrewStyleContext) -> Option<String> {
         }
     }
     None
+}
+
+/// Remove invisible Unicode directional formatting controls and BOM.
+pub fn strip_bidi_controls(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+        })
+        .collect()
+}
+
+/// Normalize double single-quotes (`''`) inside or adjacent to Hebrew letters into `"`
+/// (e.g. `ממ''ד` -> `ממ"ד`, `קנ''מ` -> `קנ"מ`, `מ''ר` -> `מ"ר`, `ת''י` -> `ת"י`).
+pub fn normalize_hebrew_quotes(input: &str) -> String {
+    if !input.contains("''") {
+        return input.to_string();
+    }
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if i + 1 < chars.len() && chars[i] == '\'' && chars[i + 1] == '\'' {
+            let prev_heb = i > 0 && is_hebrew_letter(chars[i - 1]);
+            let next_heb = i + 2 < chars.len() && is_hebrew_letter(chars[i + 2]);
+            if prev_heb || next_heb {
+                out.push('"');
+                i += 2;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Returns `true` when `text` contains at least one word from the Israeli architectural
+/// Hebrew lexicon in either logical reading order or reversed visual order.
+pub(crate) fn contains_architectural_hebrew_word(text: &str) -> bool {
+    for word in extract_hebrew_words(text) {
+        let letters: Vec<char> = word.chars().filter(|&c| is_hebrew_letter(c)).collect();
+        if letters.len() < 2 {
+            continue;
+        }
+        let fwd: String = letters.iter().collect();
+        let rev: String = letters.iter().rev().collect();
+        if matches_architectural_lexicon(&fwd) || matches_architectural_lexicon(&rev) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Full Israeli CAD text normalization pipeline:
+/// 1. Strips invisible BiDi directional formatting characters and BOM.
+/// 2. Expands CAD `%%p`/`%%c`/`%%d`/`%%%` special codes.
+/// 3. Recovers DOS-862 or Windows-1255 mojibake previously decoded as Windows-1252.
+/// 4. Normalizes double single-quotes `''` adjacent to Hebrew letters into `"`.
+/// 5. Detects logical vs visual-order vs keyboard-mapped Hebrew storage and produces
+///    clean logical reading-order text alongside visual display text.
+pub fn normalize_israeli_cad_text(raw: &str, ctx: &HebrewStyleContext) -> HebrewDetectionResult {
+    let stripped = strip_bidi_controls(raw);
+    let expanded = crate::encoding::expand_cad_percent_codes(&stripped).text;
+    let recovered = if let Some(dos) =
+        crate::encoding::try_recover_dos862_from_cp1252_str(&expanded)
+    {
+        dos
+    } else if let Some(cp1255) = crate::encoding::try_recover_cp1255_from_cp1252_str(&expanded) {
+        cp1255
+    } else {
+        expanded
+    };
+    let quoted = normalize_hebrew_quotes(&recovered);
+    let mut res = detect_hebrew_order(&quoted, ctx);
+    if res.order == HebrewStorageOrder::NoHebrew && has_visual_trailing_sign_number(&quoted) {
+        let fixed = flip_trailing_elevation_sign(&quoted);
+        if fixed != quoted {
+            res.logical_text = fixed.clone();
+            res.visual_display_text = fixed;
+            res.visual_order_detected = true;
+            res.reasons
+                .push("trailing_sign_elevation_number".to_string());
+        }
+    }
+    res
+}
+
+fn flip_trailing_elevation_sign(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() >= 4 {
+        if let Some(sign) = trimmed.chars().last() {
+            if matches!(sign, '+' | '-' | '\u{00B1}') {
+                let num = &trimmed[..trimmed.len() - sign.len_utf8()];
+                if num.contains('.')
+                    && num.chars().all(|c| c.is_ascii_digit() || c == '.')
+                    && !num.starts_with('.')
+                    && !num.ends_with('.')
+                {
+                    return s.replacen(trimmed, &format!("{sign}{num}"), 1);
+                }
+            }
+        }
+    }
+    s.to_string()
+}
+
+/// Convenience helper returning normalized logical UTF-8 text for a raw CAD label.
+pub fn normalize_hebrew_label(raw: &str) -> String {
+    let res = normalize_israeli_cad_text(raw, &HebrewStyleContext::default());
+    res.logical_text
 }
 
 /// Analyze a CAD string (single line or MTEXT plain paragraph) to detect logical vs visual Hebrew,

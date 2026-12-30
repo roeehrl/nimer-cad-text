@@ -21,6 +21,7 @@ pub enum CodePageHint {
     Utf8,
     Windows1255,
     Dos862,
+    Iso8859_8,
     Windows1252,
 }
 
@@ -33,6 +34,8 @@ pub enum DetectedEncoding {
     Windows1255,
     Dos862,
     Dos862ViaCp1252,
+    Windows1255ViaCp1252,
+    Iso8859_8,
     Windows1252,
 }
 
@@ -80,7 +83,9 @@ impl EditableText {
         let (decoded_codepage, detected_encoding) = decode_raw_codepage(bytes, hint);
         let escape_hint = match hint {
             CodePageHint::Auto => match detected_encoding {
-                DetectedEncoding::Windows1255 => CodePageHint::Windows1255,
+                DetectedEncoding::Windows1255
+                | DetectedEncoding::Windows1255ViaCp1252
+                | DetectedEncoding::Iso8859_8 => CodePageHint::Windows1255,
                 DetectedEncoding::Dos862 | DetectedEncoding::Dos862ViaCp1252 => {
                     CodePageHint::Dos862
                 }
@@ -106,9 +111,11 @@ impl EditableText {
     /// keeping the exact input UTF-8 bytes as `original_bytes`.
     pub fn from_raw_str(s: &str) -> Self {
         let bytes = s.as_bytes();
-        // Check if UTF-8 string actually carries CP1252 mojibake of DOS-862 bytes (common in DWF/DXF).
+        // Check if UTF-8 string actually carries CP1252 mojibake of DOS-862 or Windows-1255 bytes.
         let (base, enc) = if let Some(recovered) = try_recover_dos862_from_cp1252_str(s) {
             (recovered, DetectedEncoding::Dos862ViaCp1252)
+        } else if let Some(recovered) = try_recover_cp1255_from_cp1252_str(s) {
+            (recovered, DetectedEncoding::Windows1255ViaCp1252)
         } else if bytes.iter().all(|&b| b < 0x80) {
             (s.to_string(), DetectedEncoding::Ascii)
         } else {
@@ -214,7 +221,10 @@ impl EditableText {
         match target {
             DetectedEncoding::Utf8 => self.raw_string.as_bytes().to_vec(),
             DetectedEncoding::Ascii => encode_ascii_with_uplus(&self.raw_string),
-            DetectedEncoding::Windows1255 => encode_cp1255_with_uplus(&self.raw_string),
+            DetectedEncoding::Windows1255 | DetectedEncoding::Windows1255ViaCp1252 => {
+                encode_cp1255_with_uplus(&self.raw_string)
+            }
+            DetectedEncoding::Iso8859_8 => encode_iso8859_8_with_uplus(&self.raw_string),
             DetectedEncoding::Dos862 | DetectedEncoding::Dos862ViaCp1252 => {
                 encode_cp862_with_uplus(&self.raw_string)
             }
@@ -244,10 +254,16 @@ pub fn decode_raw_codepage(bytes: &[u8], hint: CodePageHint) -> (String, Detecte
         CodePageHint::Dos862 => {
             return (decode_cp862(bytes), DetectedEncoding::Dos862);
         }
+        CodePageHint::Iso8859_8 => {
+            return (decode_iso8859_8(bytes), DetectedEncoding::Iso8859_8);
+        }
         CodePageHint::Windows1252 => {
             let cp1252 = decode_cp1252(bytes);
             if let Some(recovered) = try_recover_dos862_from_cp1252_str(&cp1252) {
                 return (recovered, DetectedEncoding::Dos862ViaCp1252);
+            }
+            if let Some(recovered) = try_recover_cp1255_from_cp1252_str(&cp1252) {
+                return (recovered, DetectedEncoding::Windows1255ViaCp1252);
             }
             return (cp1252, DetectedEncoding::Windows1252);
         }
@@ -255,10 +271,13 @@ pub fn decode_raw_codepage(bytes: &[u8], hint: CodePageHint) -> (String, Detecte
     }
 
     // Auto-detection order:
-    // 1. Valid multi-byte UTF-8 takes precedence (unless it happens to be Latin-1/CP1252 mojibake of DOS-862).
+    // 1. Valid multi-byte UTF-8 takes precedence (unless it happens to be Latin-1/CP1252 mojibake of DOS-862 or CP1255).
     if let Ok(s) = std::str::from_utf8(bytes) {
         if let Some(recovered) = try_recover_dos862_from_cp1252_str(s) {
             return (recovered, DetectedEncoding::Dos862ViaCp1252);
+        }
+        if let Some(recovered) = try_recover_cp1255_from_cp1252_str(s) {
+            return (recovered, DetectedEncoding::Windows1255ViaCp1252);
         }
         return (s.to_string(), DetectedEncoding::Utf8);
     }
@@ -405,6 +424,60 @@ pub fn expand_cad_escape_sequences_with_hint(
                 && bytes[i + 2] == b'+'
             {
                 if let Some(code) = parse_hex4(&bytes[i + 3..i + 7]) {
+                    // Legacy tools sometimes write raw 8-bit DOS-862 or Windows-1255 bytes as `\U+00xx`.
+                    // Decode contiguous `\U+0080..=00FF` sequences using the active hint (or DOS-862
+                    // when bytes fall inside 0x80..=0x9A / 0x9E).
+                    if (0x0080..=0x00FF).contains(&code)
+                        && matches!(
+                            active_hint,
+                            CodePageHint::Dos862
+                                | CodePageHint::Windows1255
+                                | CodePageHint::Iso8859_8
+                                | CodePageHint::Auto
+                        )
+                    {
+                        let mut raw_run = vec![code as u8];
+                        let mut j = i + 7;
+                        while j + 7 <= bytes.len()
+                            && bytes[j] == b'\\'
+                            && (bytes[j + 1] == b'U' || bytes[j + 1] == b'u')
+                            && bytes[j + 2] == b'+'
+                        {
+                            if let Some(next_code) = parse_hex4(&bytes[j + 3..j + 7]) {
+                                if (0x0080..=0x00FF).contains(&next_code) {
+                                    raw_run.push(next_code as u8);
+                                    j += 7;
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                        let should_decode = match active_hint {
+                            CodePageHint::Dos862
+                            | CodePageHint::Windows1255
+                            | CodePageHint::Iso8859_8 => true,
+                            CodePageHint::Auto => {
+                                raw_run
+                                    .iter()
+                                    .any(|&b| (0x80..=0x9A).contains(&b) || b == 0x9E)
+                                    && raw_run
+                                        .iter()
+                                        .all(|&b| (0x80..=0x9A).contains(&b) || b == 0x9E)
+                            }
+                            _ => false,
+                        };
+                        if should_decode {
+                            let decoded = match active_hint {
+                                CodePageHint::Windows1255 => decode_cp1255(&raw_run),
+                                CodePageHint::Iso8859_8 => decode_iso8859_8(&raw_run),
+                                _ => decode_cp862(&raw_run),
+                            };
+                            out.push_str(&decoded);
+                            had_uplus = true;
+                            i = j;
+                            continue;
+                        }
+                    }
                     // Handle UTF-16 surrogate pair \U+D8xx\U+DCxx if present
                     if (0xD800..=0xDBFF).contains(&code)
                         && i + 14 <= bytes.len()
@@ -661,6 +734,29 @@ pub fn decode_cp1255(bytes: &[u8]) -> String {
 /// Decode DOS-862 (`CP862`) bytes into UTF-8, including Israeli CAD SHX `0x9E` -> `±`.
 pub fn decode_cp862(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| cp862_byte_to_char(b)).collect()
+}
+
+/// Decode ISO/IEC 8859-8 (Hebrew) bytes into UTF-8.
+pub fn decode_iso8859_8(bytes: &[u8]) -> String {
+    bytes.iter().map(|&b| iso8859_8_byte_to_char(b)).collect()
+}
+
+/// Map a single ISO/IEC 8859-8 byte to its Unicode scalar.
+pub fn iso8859_8_byte_to_char(b: u8) -> char {
+    match b {
+        0x00..=0x7F => b as char,
+        0xA0 => '\u{00A0}',
+        0xA2..=0xA9 => b as char,
+        0xAA => '\u{00D7}', // ×
+        0xAB..=0xB9 => b as char,
+        0xBA => '\u{00F7}', // ÷
+        0xBB..=0xBE => b as char,
+        0xDF => '\u{2017}', // ‗ double low line
+        0xE0..=0xFA => char::from_u32(0x05D0 + (b - 0xE0) as u32).unwrap(),
+        0xFD => '\u{200E}', // LRM
+        0xFE => '\u{200F}', // RLM
+        _ => '\u{FFFD}',
+    }
 }
 
 /// Decode Windows-1252 (`CP1252`) bytes into UTF-8.
@@ -972,6 +1068,66 @@ pub fn try_recover_dos862_from_cp1252_str(s: &str) -> Option<String> {
     Some(out)
 }
 
+/// Detect and recover Windows-1255 Hebrew bytes that were previously mis-decoded as
+/// Windows-1252 / Latin-1 (e.g. `0xE0..=0xFA` appearing as accented Latin characters such as
+/// `"÷åîú"` -> `"קומת"`, `"îî\"ã"` -> `"ממ\"ד"`, or `"çãø øèåá"` -> `"חדר רטוב"`).
+pub fn try_recover_cp1255_from_cp1252_str(s: &str) -> Option<String> {
+    if s.chars().all(|c| (c as u32) < 0x80) {
+        return None;
+    }
+    if s.chars().any(|c| ('\u{0590}'..='\u{05FF}').contains(&c)) {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(s.len());
+    let mut hebrew_bytes = 0usize;
+    let mut ascii_letters = 0usize;
+    let mut cur_run = 0usize;
+    let mut max_run = 0usize;
+    let mut strong_marker = false;
+    for ch in s.chars() {
+        let cp = ch as u32;
+        if cp < 0x80 {
+            if ch.is_ascii_alphabetic() {
+                ascii_letters += 1;
+            }
+            raw.push(cp as u8);
+            cur_run = 0;
+        } else if (0xA0..=0xFF).contains(&cp) {
+            let b = cp as u8;
+            if (0xE0..=0xFA).contains(&b) {
+                hebrew_bytes += 1;
+                cur_run += 1;
+                max_run = max_run.max(cur_run);
+                if matches!(b, 0xE6 | 0xE7 | 0xEE | 0xF0 | 0xF1 | 0xF7 | 0xF8 | 0xFA) {
+                    strong_marker = true;
+                }
+            } else if matches!(b, 0xD7 | 0xD8 | 0xAA | 0xBA) {
+                strong_marker = true;
+                cur_run = 0;
+            } else if matches!(b, 0xB0 | 0xB1 | 0xB2 | 0xB3 | 0xA4 | 0xA0) {
+                cur_run = 0;
+            } else {
+                return None;
+            }
+            raw.push(b);
+        } else if matches!(ch, '\u{2013}' | '\u{2014}') {
+            raw.push(if ch == '\u{2013}' { 0x96 } else { 0x97 });
+            cur_run = 0;
+        } else {
+            return None;
+        }
+    }
+    if hebrew_bytes < 2 || hebrew_bytes < ascii_letters {
+        return None;
+    }
+    let decoded = decode_cp1255(&raw);
+    let lex_hit = crate::bidi::contains_architectural_hebrew_word(&decoded);
+    if !lex_hit && (ascii_letters > 0 || max_run < 2 || !strong_marker) {
+        return None;
+    }
+    Some(decoded)
+}
+
 fn encode_ascii_with_uplus(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     for ch in s.chars() {
@@ -1008,6 +1164,32 @@ fn encode_cp1255_with_uplus(s: &str) -> Vec<u8> {
         } else if ch == '\u{2014}' {
             out.push(0x97);
         } else if ('\u{00A0}'..='\u{00BF}').contains(&ch) {
+            out.push(ch as u8);
+        } else {
+            append_uplus(&mut out, ch);
+        }
+    }
+    out
+}
+
+fn encode_iso8859_8_with_uplus(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    for ch in s.chars() {
+        if (ch as u32) < 0x80 {
+            out.push(ch as u8);
+        } else if ('\u{05D0}'..='\u{05EA}').contains(&ch) {
+            out.push(0xE0 + ((ch as u32) - 0x05D0) as u8);
+        } else if ch == '\u{00D7}' {
+            out.push(0xAA);
+        } else if ch == '\u{00F7}' {
+            out.push(0xBA);
+        } else if ch == '\u{2017}' {
+            out.push(0xDF);
+        } else if ch == '\u{200E}' {
+            out.push(0xFD);
+        } else if ch == '\u{200F}' {
+            out.push(0xFE);
+        } else if ('\u{00A0}'..='\u{00BE}').contains(&ch) {
             out.push(ch as u8);
         } else {
             append_uplus(&mut out, ch);

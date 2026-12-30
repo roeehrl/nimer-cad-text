@@ -51,7 +51,8 @@ pub mod wasm;
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use bidi::{
-    detect_hebrew_order, logical_line_to_visual, visual_to_logical_hebrew, BidiLineVisual,
+    detect_hebrew_order, logical_line_to_visual, normalize_hebrew_label, normalize_hebrew_quotes,
+    normalize_israeli_cad_text, strip_bidi_controls, visual_to_logical_hebrew, BidiLineVisual,
     HebrewDetectionResult, HebrewStorageOrder, HebrewStyleContext,
 };
 pub use builtin_font::{
@@ -66,9 +67,10 @@ pub use dimension::{
     ToleranceMode,
 };
 pub use encoding::{
-    decode_cp1255, decode_cp862, decode_israeli_7bit_shx_text, decode_raw_codepage,
-    expand_cad_escape_sequences, expand_cad_escape_sequences_with_hint, expand_cad_percent_codes,
-    is_israeli_7bit_shx_font, CodePageHint, DetectedEncoding, EditableText,
+    decode_cp1255, decode_cp862, decode_iso8859_8, decode_israeli_7bit_shx_text,
+    decode_raw_codepage, expand_cad_escape_sequences, expand_cad_escape_sequences_with_hint,
+    expand_cad_percent_codes, is_israeli_7bit_shx_font, try_recover_cp1255_from_cp1252_str,
+    try_recover_dos862_from_cp1252_str, CodePageHint, DetectedEncoding, EditableText,
 };
 pub use mtext::{
     layout_mtext, layout_mtext_document, layout_single_text, AttachmentPoint, CadTextColor,
